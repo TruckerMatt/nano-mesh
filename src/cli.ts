@@ -23,13 +23,17 @@ ENV VARS (immediately scrubbed from process.env on startup):
   NANO_MESH_WORKER_TOKEN        Optional shared token for worker registration auth
 
 ROUTER OPTIONS:
-  --pay-to <nano_addr>          Router receiving Nano address (required)
+  --pay-to <nano_addr>          Receiving address (default: the payout account, if a payout seed is set)
   --verify-rpc <urls>           Comma-separated RPC URL(s) to verify client payments
+  --verify-rpc-quorum <n>       RPC nodes that must confirm a payment (default: 2, or 1 with one URL)
   --work-price <xno>            Price per work_generate call (default: 0.00005)
   --rpc-price <xno>             Price per RPC call (default: 0.00001)
   --worker-share-bps <0..10000> Worker revenue share in bps (default: 9000 = 90%)
   --min-payout <xno>            Auto-payout threshold per worker (default: 0.001)
   --quorum <1..5>               Consensus quorum for critical reads (default: 2)
+  --strict-quorum <on|off>      Refuse critical calls without a full quorum (default: on)
+  --trusted-proxy <ip,cidr>     Reverse proxies whose X-Forwarded-For is believed (default: none)
+  --rpc-rate <n>                Paid calls per session and per IP in 10 seconds (default: 200)
   --free                        Disable Nano402 payment checks (local dev only)
   --dev-pow                     Use local dev PoW for payouts (nano-devnet)
   --state-file <path>           Atomic 0600 JSON ledger file
@@ -97,6 +101,10 @@ async function main() {
   let workerShareBps = 9000;
   let minPayoutXno = "0.001";
   let rpcQuorum = 2;
+  let strictQuorum = true;
+  let trustedProxies: string[] = [];
+  let verifyRpcQuorum: number | undefined;
+  let rpcRateMax: number | undefined;
   let freeMode = false;
   let devPow = false;
   let stateFile: string | undefined;
@@ -159,6 +167,21 @@ async function main() {
       case "--quorum":
         if (!/^\d+$/.test(val) || Number(val) < 1 || Number(val) > 5) throw new Error("--quorum must be 1..5");
         rpcQuorum = Number(val);
+        break;
+      case "--strict-quorum":
+        if (val !== "on" && val !== "off") throw new Error("--strict-quorum must be 'on' or 'off'");
+        strictQuorum = val === "on";
+        break;
+      case "--trusted-proxy":
+        trustedProxies = val.split(",").map((s) => s.trim()).filter(Boolean);
+        break;
+      case "--verify-rpc-quorum":
+        if (!/^[1-9]\d?$/.test(val)) throw new Error("--verify-rpc-quorum must be a positive number");
+        verifyRpcQuorum = Number(val);
+        break;
+      case "--rpc-rate":
+        if (!/^[1-9]\d{0,6}$/.test(val)) throw new Error("--rpc-rate must be a positive number");
+        rpcRateMax = Number(val);
         break;
       case "--state-file":
         stateFile = val;
@@ -232,7 +255,6 @@ async function main() {
   }
 
   if (cmd === "router") {
-    if (!payTo) throw new Error("--pay-to <nano_addr> is required for 'router'");
     if (!sessionSecret) throw new Error("Missing NANO_MESH_SESSION_SECRET environment variable");
     if (freeMode && !isLoopbackHost(host)) {
       throw new Error("--free mode is restricted to loopback hosts (127.0.0.1 / ::1 / localhost)");
@@ -241,8 +263,15 @@ async function main() {
       console.warn('[nano-mesh router] Warning: --cors "*" allows any origin to call the router.');
     }
     const payoutSigner = payoutSeed
-      ? new NanoRpcPayoutSigner({ seed: payoutSeed, rpcUrl: verifyRpcUrl, devPow })
+      ? new NanoRpcPayoutSigner({ seed: payoutSeed, rpcUrl: verifyRpcUrl, rpcQuorum: verifyRpcQuorum, devPow })
       : undefined;
+    payTo ??= payoutSigner?.address;
+    if (!payTo) throw new Error("--pay-to <nano_addr> is required for 'router' without a payout seed");
+    if (payoutSigner && payTo.replace(/^xrb_/, "nano_") !== payoutSigner.address) {
+      console.warn(
+        `[nano-mesh router] Warning: clients pay ${payTo}, but workers are paid from ${payoutSigner.address}. Move funds there yourself, or leave out --pay-to.`
+      );
+    }
     const router = await createMeshRouter({
       payTo,
       sessionSecret,
@@ -254,6 +283,10 @@ async function main() {
       workerShareBps,
       minPayoutXno,
       rpcQuorum,
+      strictQuorum,
+      trustedProxies,
+      verifyRpcQuorum,
+      rpcRateMax,
       freeMode,
       stateFile,
       host,
