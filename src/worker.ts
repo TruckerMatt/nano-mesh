@@ -242,11 +242,11 @@ export class MeshWorkerAgent {
     if (this.closed || this.reconnectTimer) return;
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(30_000, this.reconnectDelay * 2);
+    // Keeps the process alive: nothing else does while there is no connection.
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
-    this.reconnectTimer.unref?.();
   }
 
   private reply(ws: WebSocket, obj: unknown): void {

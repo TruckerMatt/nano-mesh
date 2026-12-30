@@ -172,7 +172,7 @@ export function sanitizeRpcRequest(body: Json): Json {
 
 export type RpcReply =
   /** `data` holds only what `digest` covers. */
-  | { kind: "answer"; digest: string; data: Json; isError: boolean }
+  | { kind: "answer"; digest: string; data: Json; isError: boolean; compare?: unknown }
   /** The node could not answer; this says nothing about the ledger. */
   | { kind: "failed"; message: string }
   /** Not a reply an honest node gives. */
@@ -410,11 +410,36 @@ export function readRpcReply(body: Json, data: Json): RpcReply {
   }
   try {
     const { data: known, digest } = readAnswer(body, data);
-    return { kind: "answer", digest: JSON.stringify(digest ?? known), data: known, isError: false };
+    const compare = digest ?? known;
+    return { kind: "answer", digest: JSON.stringify(compare), data: known, isError: false, compare };
   } catch (err) {
     if (err instanceof InvalidReply) return { kind: "invalid" };
     throw err;
   }
+}
+
+/** Maps whose keys are part of the answer; elsewhere a missing key is an unsupported field. */
+const KEYED_BY_LEDGER = new Set(["blocks", "balances"]);
+
+function conflicts(a: unknown, b: unknown, name = ""): boolean {
+  if (name === "contents") [a, b] = [parseBlockContents(a), parseBlockContents(b)];
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const other = b;
+    return a.length !== b.length || a.some((x, i) => conflicts(x, other[i]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const [x, y] = [a as Json, b as Json];
+    if (KEYED_BY_LEDGER.has(name) && Object.keys(x).sort().join() !== Object.keys(y).sort().join()) return true;
+    return Object.keys(x).some((k) => k in y && conflicts(x[k], y[k], k));
+  }
+  return a !== b;
+}
+
+/** Whether two answers contradict each other, rather than one just lacking optional fields. */
+export function repliesConflict(a: RpcReply, b: RpcReply): boolean {
+  if (a.kind !== "answer" || b.kind !== "answer") return true;
+  if (a.isError || b.isError) return a.digest !== b.digest;
+  return conflicts(a.compare, b.compare);
 }
 
 /** The digest of a successful reply, or null for errors and malformed replies. */
