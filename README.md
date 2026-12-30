@@ -80,11 +80,13 @@ Incoming payments to the payout account are received ten at a time, if they are 
 - Nodes report themselves when they first saw a block. A node that was set up again later reports a later time.
 - The payout account's last block must be a state block, or an epoch upgrade of one. If its history ends in an older block type, send any amount from it first.
 - A `503` for a quorum call can be caused by one established worker that is the only one online.
+- Only workers whose agreeing answer arrives before the quorum is reached share the fee of a quorum call. A slower correct answer keeps its reputation but earns nothing.
 - PoW for payouts comes from the `--verify-rpc` nodes unless `--dev-pow` is set.
 
 ## Upgrading from 0.1.0
 
 - Existing state files load. Payouts left pending are looked up on the ledger, over several rounds if the account has a long history, and then settled or paid. They hold up nobody else. Before going back to 0.1.0, stop the router cleanly.
+- If a payout was left pending, put an RPC node that responds first in `--verify-rpc`. The search asks nodes in order, so a first node that hangs can delay receiving funds into the payout account for hours.
 - Workers start again as newcomers, because 0.1.0 did not record which jobs were proven.
 - Strict quorum is now on. A mesh with a single RPC worker needs `--strict-quorum off` or `--quorum 1`.
 - `verifyPreviousBalance` is ignored: amounts are always checked against the ledger.
