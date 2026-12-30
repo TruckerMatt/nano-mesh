@@ -1,0 +1,45 @@
+{
+  "name": "nano-mesh",
+  "version": "0.1.0",
+  "description": "Self-sustaining Nano402 decentralized GPU PoW and consensus-checked RPC mesh with verify-before-pay feeless worker payouts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TruckerMatt/nano-mesh.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "nano-mesh": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "nanocurrency-web": "^2.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.6.0",
+    "vitest": "^3.2.7"
+  }
+}
