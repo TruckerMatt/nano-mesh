@@ -5,13 +5,14 @@ import {
   HEX_16_RE,
   HEX_64_RE,
   isValidNanoAddress,
+  MAX_WORKER_REPLY_BYTES,
   normalizeNanoAddress,
   type MeshWorkerOptions,
 } from "./types";
 
 const MAX_WS_PAYLOAD_BYTES = 256 * 1024;
-const MAX_RPC_RESPONSE_BYTES = 1024 * 1024;
-const MAX_WS_BUFFERED_BYTES = 512 * 1024;
+const MAX_RPC_RESPONSE_BYTES = MAX_WORKER_REPLY_BYTES;
+const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
 
 function assertValidWsUrl(rawUrl: string): string {
   let parsed: URL;
@@ -324,6 +325,10 @@ export class MeshWorkerAgent {
           throw new Error(`Disallowed RPC action: ${String(body.action)}`);
         }
         const data = await postJsonBounded(this.fetchImpl, this.nodeRpcUrl, body, this.timeoutMs);
+        // A larger frame would make the router drop the connection.
+        if (Buffer.byteLength(JSON.stringify(data), "utf8") > MAX_WORKER_REPLY_BYTES) {
+          throw new Error("Node reply exceeds the size limit");
+        }
         this.reply(ws, { type: "job_result", jobId, ok: true, result: data });
         return;
       }
