@@ -58,6 +58,8 @@ node dist/cli.js worker \
 
 **Payouts.** The next payout is built only on a block that `--verify-rpc-quorum` nodes confirm as the payout account's last one, that the account itself signed (or that is a genuine epoch upgrade), and that follows the router's own last block. A payout counts as paid once that many nodes confirm it. While its outcome is unknown, the identical block is sent again every 30 seconds and later payouts wait. An amount becomes owed again only when another confirmed block took its place or a quorum refused it, and the new block then shuts the old one out. Use the payout account for nothing else while the router runs.
 
+Two equal payouts to one worker that are signed on the same previous block are the same block and move money once. The ledger therefore keeps the hash of every payout it counted as paid. If a newly signed block turns out to exist already, because the nodes lag behind, it is not sent: the amount stays owed and is tried again on the next pass.
+
 Incoming payments to the payout account are received ten at a time, if they are worth at least the cheapest call (and 0.000001 XNO).
 
 **Stuck payouts.** `nano-mesh payouts --state-file <path>` lists open payouts. Stop the router first. In three cases only you can decide:

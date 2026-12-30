@@ -373,6 +373,116 @@ describe("The result of a payout", () => {
   });
 });
 
+// Two payouts of the same amount to the same worker, signed on the same previous block, are one
+// and the same block. It must never count for both.
+describe("Equal payouts to one worker", () => {
+  /** Answers as a node that has not seen the newest block `hash` of the payout account yet. */
+  const lagging = (node: MockNode, previous: string) => (b: Json) =>
+    b.action === "account_info" ? { frontier: previous, balance: "0", representative: PAYOUT } : undefined;
+  const paidRaw = (store: MeshLedgerStore) => BigInt(store.getWorker(WORKER)!.paidTotalRaw);
+  const owedRaw = (store: MeshLedgerStore) => BigInt(store.getWorker(WORKER)!.owedRaw);
+
+  // Worked before for payouts of this version: the open one blocks the next.
+  it("wait for each other while the first has an unknown outcome, also across restarts", async () => {
+    const { node, signer } = await payoutSetup("5", ABC);
+    const stateFile = tempFile();
+    let store = owing(WORKER, AMOUNT, stateFile);
+    const drop = (b: Json) => (b.action === "process" ? new Response("", { status: 504 }) : undefined);
+    await engineFor(store, signer(drop)).maybePayout(WORKER);
+    const first = store.getWorker(WORKER)!.pendingPayout!.txHash!;
+    store.creditWorker(WORKER, AMOUNT);
+    await engineFor(store, signer(drop)).maybePayout(WORKER);
+    store.close();
+    store = new MeshLedgerStore({ stateFile });
+    expect(store.getWorker(WORKER)!.pendingPayout!.txHash).toBe(first);
+    await engineFor(store, signer()).reconcile();
+    expect([paidTo(node), paidRaw(store), owedRaw(store)]).toEqual([2n * AMOUNT, 2n * AMOUNT, 0n]);
+  });
+
+  it("are both made when the operator settled the first one", async () => {
+    const { node, signer } = await payoutSetup("5", ABC);
+    const stateFile = tempFile();
+    let store = owing(WORKER, AMOUNT, stateFile);
+    let lost: Json | undefined;
+    await engineFor(store, signer((b) => {
+      if (b.action === "process") lost = b.block;
+      return b.action === "process" ? new Response("", { status: 504 }) : undefined;
+    })).maybePayout(WORKER);
+    store.close();
+    managePayouts({ stateFile, worker: WORKER, mark: "paid", confirm: true });
+
+    store = new MeshLedgerStore({ stateFile });
+    store.creditWorker(WORKER, AMOUNT);
+    const engine = engineFor(store, signer());
+    await engine.reconcile();
+    // Would be the block that the operator counted as paid already.
+    expect([paidTo(node), paidRaw(store), owedRaw(store)]).toEqual([0n, AMOUNT, AMOUNT]);
+    expect(node.handle({ action: "process", block: lost }).hash).toBeTruthy();
+    await engine.reconcile();
+    expect([paidTo(node), paidRaw(store), owedRaw(store)]).toEqual([2n * AMOUNT, 2n * AMOUNT, 0n]);
+  });
+
+  for (const how of ["version 0.1.0", "a compacted ledger without a last block"]) {
+    it(`are both made when the node lags one block behind after an upgrade from ${how}`, async () => {
+      const { node, signer } = await payoutSetup("5");
+      const previous = chainOf(node).frontier;
+      const stateFile = tempFile();
+      if (how === "version 0.1.0") {
+        await signer().send({ to: WORKER, amountRaw: AMOUNT });
+        writeFileSync(stateFile, JSON.stringify({
+          version: 1, claimedTxHashes: [], sessions: [], totalJobsCompleted: 1, totalPaidRaw: AMOUNT.toString(),
+          workers: [{ address: WORKER, owedRaw: "0", paidTotalRaw: AMOUNT.toString(), jobsCompleted: 1 }],
+        }));
+      } else {
+        const before = owing(WORKER, AMOUNT, stateFile);
+        await engineFor(before, signer()).maybePayout(WORKER);
+        before.forgetLastPayoutBlock();
+        before.save();
+        before.close();
+      }
+      const store = new MeshLedgerStore({ stateFile });
+      store.creditWorker(WORKER, AMOUNT);
+      node.calls.length = 0;
+      await engineFor(store, signer(lagging(node, previous))).maybePayout(WORKER);
+      expect(node.calls.filter((c) => c.action === "process")).toEqual([]);
+      expect([paidRaw(store), owedRaw(store)]).toEqual([AMOUNT, AMOUNT]);
+      expect(store.getWorker(WORKER)!.pendingPayout).toBeUndefined();
+      await engineFor(store, signer()).maybePayout(WORKER);
+      expect([paidTo(node), paidRaw(store), owedRaw(store)]).toEqual([2n * AMOUNT, 2n * AMOUNT, 0n]);
+    });
+  }
+
+  // Worked before: the next payout is built on our own last block whatever the node says.
+  it("are both made when the node lags one block behind", async () => {
+    const { node, signer } = await payoutSetup("5");
+    const previous = chainOf(node).frontier;
+    const store = owing();
+    await engineFor(store, signer()).maybePayout(WORKER);
+    store.creditWorker(WORKER, AMOUNT);
+    await engineFor(store, signer(lagging(node, previous))).maybePayout(WORKER);
+    await engineFor(store, signer()).maybePayout(WORKER);
+    expect([paidTo(node), paidRaw(store), owedRaw(store)]).toEqual([2n * AMOUNT, 2n * AMOUNT, 0n]);
+  });
+
+  it("are not both reported as sent by send() or a custom signer", async () => {
+    const { node, signer } = await payoutSetup("5");
+    let down = true;
+    const s = signer((b) => (down && b.action === "process" ? new Response("", { status: 504 }) : undefined));
+    await expect(s.send({ to: WORKER, amountRaw: AMOUNT })).rejects.toThrow(/ambiguous/);
+    down = false;
+    await expect(s.send({ to: WORKER, amountRaw: AMOUNT })).rejects.toThrow(/belongs to an earlier one/);
+    expect(paidTo(node)).toBe(0n);
+
+    const store = owing();
+    const same = { address: PAYOUT, send: async () => ({ hash: HASH, amountRaw: "", amountXno: "", to: WORKER }) };
+    const engine = engineFor(store, same as any);
+    expect((await engine.maybePayout(WORKER)).paid).toBe(true);
+    store.creditWorker(WORKER, AMOUNT);
+    expect((await engine.maybePayout(WORKER)).paid).toBe(false);
+    expect([paidRaw(store), owedRaw(store)]).toEqual([AMOUNT, AMOUNT]);
+  });
+});
+
 describe("Payouts that version 0.1.0 left open", () => {
   const legacyState = (stateFile: string, ts = NOW) => {
     writeFileSync(stateFile, JSON.stringify({

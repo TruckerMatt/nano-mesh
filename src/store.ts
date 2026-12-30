@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { computeStateBlockHash } from "./blake2b";
 import {
   HEX_64_RE,
   isValidNanoAddress,
@@ -50,6 +51,7 @@ interface JournalEntry {
   sessions?: PrepaidSessionRecord[];
   workers?: WorkerLedgerEntry[];
   payoutChain?: { last?: SignedStateBlock; released: ReleasedPayoutRecord[] };
+  settled?: string;
   jobs: number;
   paid: string;
 }
@@ -82,6 +84,11 @@ export class MeshLedgerStore {
   private readonly locks = new Map<string, Promise<unknown>>();
   private released: ReleasedPayoutRecord[] = [];
   private lastBlock?: SignedStateBlock;
+  /**
+   * Hash of every payout counted as paid; never forgotten. Equal payouts signed on the same
+   * previous block have the same hash, and only one payment is made for one hash.
+   */
+  private readonly settled = new Set<string>();
   /** Set while the snapshot on disk can be continued by appending to the journal. */
   private journalId?: string;
   private journalBytes = 0;
@@ -149,6 +156,10 @@ export class MeshLedgerStore {
       this.loadWorker(w);
     }
     this.loadPayoutChain(data.lastPayoutBlock, data.releasedPayouts ?? []);
+    if (data.settledPayouts !== undefined && !Array.isArray(data.settledPayouts)) {
+      throw new Error("Invalid settledPayouts in nano-mesh state file");
+    }
+    for (const hash of data.settledPayouts ?? []) this.loadSettled(hash);
     this.totalJobsCompleted = data.totalJobsCompleted;
     this.totalPaidRaw = data.totalPaidRaw;
     this.snapshotBytes = raw.length;
@@ -180,6 +191,7 @@ export class MeshLedgerStore {
       for (const s of e.sessions ?? []) this.loadSession(s);
       for (const w of e.workers ?? []) this.loadWorker(w);
       if (e.payoutChain) this.loadPayoutChain(e.payoutChain.last, e.payoutChain.released);
+      if (e.settled !== undefined) this.loadSettled(e.settled);
       if (!Number.isInteger(e.jobs) || !UINT_RE.test(e.paid)) throw new Error("Corrupted nano-mesh journal");
       this.totalJobsCompleted = e.jobs;
       this.totalPaidRaw = e.paid;
@@ -199,6 +211,13 @@ export class MeshLedgerStore {
       at: typeof at === "number" && Number.isFinite(at) ? at : 0,
       sessionId: typeof sessionId === "string" ? sessionId : null,
     });
+  }
+
+  private loadSettled(hash: unknown): void {
+    if (typeof hash !== "string" || !HEX_64_RE.test(hash)) {
+      throw new Error("Invalid settledPayouts in nano-mesh state file");
+    }
+    this.settled.add(hash.toUpperCase());
   }
 
   private loadPayoutChain(last: unknown, released: unknown): void {
@@ -296,6 +315,7 @@ export class MeshLedgerStore {
       journalId,
       ...(this.lastBlock ? { lastPayoutBlock: this.lastBlock } : {}),
       releasedPayouts: this.released,
+      settledPayouts: [...this.settled],
     };
     const text = JSON.stringify(payload);
     const tmp = `${this.stateFile}.tmp-${randomBytes(8).toString("hex")}`;
@@ -595,12 +615,26 @@ export class MeshLedgerStore {
     return this.lastBlock;
   }
 
+  /** True when a block with this hash already paid something, or is about to. */
+  public isPayoutHashUsed(hash: string): boolean {
+    const upper = hash.toUpperCase();
+    return (
+      this.settled.has(upper) ||
+      (this.lastBlock !== undefined && computeStateBlockHash(this.lastBlock) === upper) ||
+      [...this.workers.values()].some((w) => w.pendingPayout?.txHash?.toUpperCase() === upper)
+    );
+  }
+
   /** Changes one worker's entry together with the payout chain, in one write. */
   private updatePayout(
     entry: WorkerLedgerEntry | undefined,
     chain: { last?: SignedStateBlock; released: ReleasedPayoutRecord[] } | undefined,
-    paidRaw = 0n
+    paidRaw = 0n,
+    settledHash?: string
   ): void {
+    if (settledHash && this.settled.has(settledHash)) {
+      throw new Error(`Block ${settledHash} already paid another payout`);
+    }
     const prev = entry && this.workers.get(entry.address);
     const before = { last: this.lastBlock, released: this.released, paid: this.totalPaidRaw };
     if (entry) this.workers.set(entry.address, entry);
@@ -608,10 +642,16 @@ export class MeshLedgerStore {
       this.lastBlock = chain.last;
       this.released = chain.released;
     }
+    if (settledHash) this.settled.add(settledHash);
     this.totalPaidRaw = (BigInt(this.totalPaidRaw) + paidRaw).toString();
     try {
-      this.persist({ ...(entry ? { workers: [entry] } : {}), ...(chain ? { payoutChain: chain } : {}) });
+      this.persist({
+        ...(entry ? { workers: [entry] } : {}),
+        ...(chain ? { payoutChain: chain } : {}),
+        ...(settledHash ? { settled: settledHash } : {}),
+      });
     } catch (err) {
+      if (settledHash) this.settled.delete(settledHash);
       if (prev) this.workers.set(prev.address, prev);
       this.lastBlock = before.last;
       this.released = before.released;
@@ -679,10 +719,15 @@ export class MeshLedgerStore {
     );
   }
 
-  public commitPayout(address: string, payoutId: string, signed?: SignedStateBlock): void {
+  /**
+   * Counts a payout as paid. `foundHash` names its block when none was saved before. Throws if
+   * that block already paid another payout.
+   */
+  public commitPayout(address: string, payoutId: string, signed?: SignedStateBlock, foundHash?: string): void {
     const entry = this.workers.get(normalizeNanoAddress(address));
     if (!entry || entry.pendingPayout?.id !== payoutId) return;
     const amount = BigInt(entry.pendingPayout.amountRaw);
+    const hash = entry.pendingPayout.txHash ?? foundHash;
     this.updatePayout(
       {
         ...entry,
@@ -691,7 +736,8 @@ export class MeshLedgerStore {
       },
       // A new block on our chain shuts out everything that was released before it.
       signed ? { last: signed, released: [] } : undefined,
-      amount
+      amount,
+      hash && HEX_64_RE.test(hash) ? hash.toUpperCase() : undefined
     );
   }
 
@@ -736,7 +782,7 @@ export class MeshLedgerStore {
     const found = this.released.find((r) => r.txHash === hash.toUpperCase());
     if (!found) return false;
     const entry = this.workers.get(found.address);
-    if (!entry) return false;
+    if (!entry || this.settled.has(found.txHash.toUpperCase())) return false;
     const amount = BigInt(found.amountRaw);
     const owed = BigInt(entry.owedRaw);
     this.updatePayout(
@@ -746,7 +792,8 @@ export class MeshLedgerStore {
         paidTotalRaw: (BigInt(entry.paidTotalRaw) + amount).toString(),
       },
       { last: this.lastBlock, released: [] },
-      amount
+      amount,
+      found.txHash.toUpperCase()
     );
     return true;
   }

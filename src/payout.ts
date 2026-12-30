@@ -77,6 +77,8 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
   private readonly searchBlocks: number;
   private sendQueue: Promise<unknown> = Promise.resolve();
   private lastSent?: SignedStateBlock;
+  /** Blocks from `send` that were accepted or may still be. */
+  private readonly sentHashes = new Set<string>();
 
   constructor(options: NanoRpcPayoutSignerOptions) {
     if (Boolean(options.seed) === Boolean(options.privateKey)) {
@@ -372,13 +374,22 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
 
   /**
    * Prepares and broadcasts in one step, without saving anything in between. MeshPayoutEngine
-   * does not use this; it saves the signed block first.
+   * does not use this; it saves the signed block first. Throws without sending when the block
+   * would be the same as an earlier one, which happens when an equal payment is made while the
+   * first is unresolved or the node lags behind: one block pays only once.
    */
   public send(params: { to: string; amountRaw: bigint }) {
     const run = async () => {
       const prepared = await this.prepare({ ...params, head: await this.chainHead(this.lastSent) });
+      if (this.sentHashes.has(prepared.hash) || (await this.chainStatus(prepared)) !== "open") {
+        throw new Error(`Payout not sent: block ${prepared.hash} belongs to an earlier one`);
+      }
+      this.sentHashes.add(prepared.hash);
       const { outcome, error } = await this.broadcast(prepared);
-      if (outcome === "rejected") throw new Error(`Payout rejected: ${error}`);
+      if (outcome === "rejected") {
+        this.sentHashes.delete(prepared.hash);
+        throw new Error(`Payout rejected: ${error}`);
+      }
       if (outcome === "unknown") {
         throw new AmbiguousBroadcastError(`Payout outcome ambiguous: ${error}`, prepared.hash);
       }
@@ -554,7 +565,7 @@ export class MeshPayoutEngine {
         await this.exclusive(async () => {
           if (this.closed || this.store.getWorker(w.address)?.pendingPayout?.id !== p.id) return;
           if (result === "found") {
-            this.store.commitPayout(w.address, p.id);
+            this.store.commitPayout(w.address, p.id, undefined, hash);
             this.onEvent?.(`Earlier payout to ${w.address} found on the ledger (${hash})`);
             return;
           }
@@ -563,6 +574,7 @@ export class MeshPayoutEngine {
           if (!head || head.frontier !== search.top) return; // Search the new blocks first
           this.adopt(head);
           const prepared = await signer.prepare({ to: w.address, amountRaw, head });
+          if (!(await this.isNewPayment(signer, w.address, prepared))) return;
           this.store.attachPayoutBlock(w.address, p.id, prepared);
           this.onEvent?.(`Earlier payout to ${w.address} never reached the ledger; paying it now`);
           await this.settle(signer, w.address, p.id, prepared, true);
@@ -571,6 +583,21 @@ export class MeshPayoutEngine {
         this.report(`Earlier payout to ${w.address} is still unresolved`, err);
       }
     }
+  }
+
+  /**
+   * False when a block just signed is one that already exists. The hash covers the previous
+   * block, the recipient and the amount, so an equal payout signed on an outdated last block
+   * gets the hash of the earlier one: sending it pays nothing, yet it would look confirmed. The
+   * amount stays owed and is tried again on the next pass.
+   */
+  private async isNewPayment(signer: DurablePayoutSigner, address: string, prepared: PreparedPayout): Promise<boolean> {
+    // Our own records cover payouts of this version, the nodes those of earlier ones.
+    if (!this.store.isPayoutHashUsed(prepared.hash) && (await signer.chainStatus(prepared)) === "open") return true;
+    this.onEvent?.(
+      `Payout to ${address} postponed: block ${prepared.hash} belongs to an earlier one, or the nodes lag behind`
+    );
+    return false;
   }
 
   /** Brings one saved payout to an end. Returns false while its fate is unknown. */
@@ -632,6 +659,7 @@ export class MeshPayoutEngine {
       // Booking an older payout may have changed what is owed.
       if (this.store.getWorker(address)?.owedRaw !== amountRaw.toString()) return { paid: false };
       prepared = await signer.prepare({ to: address, amountRaw, head });
+      if (!(await this.isNewPayment(signer, address, prepared))) return { paid: false };
     } catch (err) {
       // Nothing was saved or broadcast, so the amount simply stays owed.
       this.report(`Payout to ${address} not started`, err);
@@ -665,7 +693,12 @@ export class MeshPayoutEngine {
       this.report(`Payout failed (released) for ${address}`, err);
       return { paid: false };
     }
-    this.store.commitPayout(address, reserved.id);
+    if (this.store.isPayoutHashUsed(res.hash)) {
+      this.store.releasePayout(address, reserved.id);
+      this.onEvent?.(`Payout to ${address} stays owed: the signer returned ${res.hash}, which paid an earlier one`);
+      return { paid: false };
+    }
+    this.store.commitPayout(address, reserved.id, undefined, res.hash);
     this.onEvent?.(`Paid ${res.amountXno} XNO -> ${address} (${res.hash})`);
     return { paid: true, hash: res.hash, amountRaw: res.amountRaw };
   }

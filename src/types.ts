@@ -115,6 +115,8 @@ export interface SerializedMeshState {
   journalId?: string;
   lastPayoutBlock?: SignedStateBlock;
   releasedPayouts?: ReleasedPayoutRecord[];
+  /** Hashes of all payouts ever counted as paid. Absent in files of older versions. */
+  settledPayouts?: string[];
 }
 
 export interface MeshPayoutSigner {
