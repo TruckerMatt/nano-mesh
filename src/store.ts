@@ -28,8 +28,11 @@ import {
 
 /** A payment can be claimed this long after its challenge expired. */
 export const CLAIM_WINDOW_SEC = 30 * 86_400;
-/** By then every token that could name the payment again has expired. */
-const FORGET_CLAIMS_AFTER_SEC = 2 * CLAIM_WINDOW_SEC;
+/**
+ * By then every token for the payment has expired. Its hash is kept for good, because a payment
+ * must never be credited twice; only the time and session go, which leaves about 70 bytes.
+ */
+const FORGET_CLAIM_DETAILS_AFTER_SEC = 2 * CLAIM_WINDOW_SEC;
 const FORGET_SESSIONS_AFTER_SEC = 30 * 86_400;
 /** What is left of a one-off payment after its call: worth nothing, but one record each. */
 const DUST_RAW = 10n ** 15n;
@@ -84,12 +87,15 @@ export class MeshLedgerStore {
   private journalBytes = 0;
   private snapshotBytes = 0;
   private closed = false;
+  private readonly beforeWrite?: () => void;
   /** Newest time in the ledger. Old records are dropped relative to it, not to the system clock. */
   private newest = 0;
   public totalJobsCompleted = 0;
   public totalPaidRaw = "0";
 
-  constructor(options: { stateFile?: string; nowSeconds?: () => number } = {}) {
+  /** `beforeWrite` may throw to stop a write, e.g. when the ledger's lock was lost. */
+  constructor(options: { stateFile?: string; nowSeconds?: () => number; beforeWrite?: () => void } = {}) {
+    this.beforeWrite = options.beforeWrite;
     this.stateFile = options.stateFile;
     this.journalFile = options.stateFile ? `${options.stateFile}.journal` : undefined;
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
@@ -190,7 +196,7 @@ export class MeshLedgerStore {
       throw new Error("Invalid txHash in claimedTxHashes");
     }
     this.setClaim(hash.toUpperCase(), {
-      at: typeof at === "number" && Number.isFinite(at) ? at : this.nowSeconds(),
+      at: typeof at === "number" && Number.isFinite(at) ? at : 0,
       sessionId: typeof sessionId === "string" ? sessionId : null,
     });
   }
@@ -240,7 +246,8 @@ export class MeshLedgerStore {
       !UINT_RE.test(w.paidTotalRaw) ||
       typeof w.jobsCompleted !== "number" ||
       !Number.isInteger(w.jobsCompleted) ||
-      w.jobsCompleted < 0
+      w.jobsCompleted < 0 ||
+      (w.verifiedJobs !== undefined && (!Number.isInteger(w.verifiedJobs) || w.verifiedJobs < 0))
     ) {
       throw new Error("Invalid worker ledger entry in nano-mesh state file");
     }
@@ -272,13 +279,16 @@ export class MeshLedgerStore {
     if (!this.stateFile) return;
     // Another router may own the file by now.
     if (this.closed) throw new Error("The ledger is closed");
+    this.beforeWrite?.();
     this.forgetOldRecords();
     mkdirSync(dirname(this.stateFile), { recursive: true, mode: 0o700 });
     const journalId = randomBytes(8).toString("hex");
+    // Claims with details first, so that the list of details can end early.
+    const claims = [...this.claims].sort((a, b) => Number(b[1].at > 0) - Number(a[1].at > 0));
     const payload: SerializedMeshState = {
       version: 1,
-      claimedTxHashes: Array.from(this.claims.keys()),
-      claimDetails: Array.from(this.claims.values(), (c) => [c.at, c.sessionId]),
+      claimedTxHashes: claims.map(([hash]) => hash),
+      claimDetails: claims.filter(([, c]) => c.at > 0).map(([, c]) => [c.at, c.sessionId]),
       sessions: Array.from(this.sessions.values()),
       workers: Array.from(this.workers.values()),
       totalJobsCompleted: this.totalJobsCompleted,
@@ -334,8 +344,8 @@ export class MeshLedgerStore {
 
   private forgetOldRecords(): void {
     const now = this.newest;
-    for (const [hash, c] of this.claims) {
-      if (now - c.at > FORGET_CLAIMS_AFTER_SEC) this.claims.delete(hash);
+    for (const c of this.claims.values()) {
+      if (c.at > 0 && now - c.at > FORGET_CLAIM_DETAILS_AFTER_SEC) Object.assign(c, { at: 0, sessionId: null });
     }
     for (const [id, s] of this.sessions) {
       if (now - s.updatedAt > FORGET_SESSIONS_AFTER_SEC && BigInt(s.balanceRaw) <= DUST_RAW) {
@@ -348,6 +358,7 @@ export class MeshLedgerStore {
   private persist(changed: Omit<JournalEntry, "jobs" | "paid">): void {
     if (!this.stateFile) return;
     if (this.closed) throw new Error("The ledger is closed");
+    this.beforeWrite?.();
     if (!this.journalId || this.journalBytes > Math.max(MIN_COMPACT_BYTES, this.snapshotBytes)) {
       this.save();
       return;
@@ -532,7 +543,8 @@ export class MeshLedgerStore {
     this.creditWorkersBatch([{ address, amountRaw }]);
   }
 
-  public creditWorkersBatch(credits: Array<{ address: string; amountRaw: bigint }>): void {
+  /** `verified`: the result was proven, by valid work or by a quorum. */
+  public creditWorkersBatch(credits: Array<{ address: string; amountRaw: bigint }>, verified = false): void {
     if (credits.length === 0) return;
     // Validate all entries BEFORE mutating in-memory state.
     const normalizedCredits: Array<{ address: string; amountRaw: bigint }> = [];
@@ -560,6 +572,7 @@ export class MeshLedgerStore {
         owedRaw: (BigInt(prev?.owedRaw ?? "0") + c.amountRaw).toString(),
         paidTotalRaw: prev?.paidTotalRaw ?? "0",
         jobsCompleted: (prev?.jobsCompleted ?? 0) + 1,
+        verifiedJobs: (prev?.verifiedJobs ?? 0) + (verified ? 1 : 0),
         ...(prev?.pendingPayout ? { pendingPayout: { ...prev.pendingPayout } } : {}),
       });
     }
@@ -653,6 +666,19 @@ export class MeshLedgerStore {
     return id;
   }
 
+  /** Saves the block that is to replace a payout of version 0.1.0 before its first broadcast. */
+  public attachPayoutBlock(address: string, payoutId: string, prepared: PreparedPayout): void {
+    const entry = this.workers.get(normalizeNanoAddress(address));
+    if (!entry?.pendingPayout || entry.pendingPayout.id !== payoutId) throw new Error("The payout is not open any more");
+    this.updatePayout(
+      {
+        ...entry,
+        pendingPayout: { ...entry.pendingPayout, txHash: prepared.hash, block: prepared.block, legacy: true },
+      },
+      undefined
+    );
+  }
+
   public commitPayout(address: string, payoutId: string, signed?: SignedStateBlock): void {
     const entry = this.workers.get(normalizeNanoAddress(address));
     if (!entry || entry.pendingPayout?.id !== payoutId) return;
@@ -670,10 +696,16 @@ export class MeshLedgerStore {
   }
 
   /** Makes the amount owed again. `txHash` names the signed block that was not accepted. */
-  public releasePayout(address: string, payoutId: string, txHash?: string): void {
+  public releasePayout(address: string, payoutId: string, txHash?: string, byOperator = false): void {
     const entry = this.workers.get(normalizeNanoAddress(address));
     if (!entry || entry.pendingPayout?.id !== payoutId) return;
-    const { amountRaw } = entry.pendingPayout;
+    const { amountRaw, legacy } = entry.pendingPayout;
+    if (legacy && !byOperator) {
+      // Still unknown whether 0.1.0 paid it, so the ledger has to be searched again.
+      const { txHash: _hash, block: _block, legacy: _legacy, ...open } = entry.pendingPayout;
+      this.updatePayout({ ...entry, pendingPayout: open }, undefined);
+      return;
+    }
     const released = this.released.filter((r) => r.txHash !== txHash);
     if (txHash) released.push({ address: entry.address, amountRaw, txHash });
     this.updatePayout(
@@ -686,9 +718,13 @@ export class MeshLedgerStore {
     );
   }
 
-  /** Records a receive block of ours as the newest one. */
+  /** Forgets which block of ours is the newest, so that the nodes' word is taken for it. */
+  public forgetLastPayoutBlock(): void {
+    this.updatePayout(undefined, { last: undefined, released: this.released });
+  }
+
+  /** Records a confirmed receive block of ours as the newest one. */
   public setLastPayoutBlock(signed: SignedStateBlock): void {
-    this.reviveReleasedPayout(signed.previous);
     this.updatePayout(undefined, { last: signed, released: [] });
   }
 

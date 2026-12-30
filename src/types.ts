@@ -72,6 +72,8 @@ export interface PendingPayoutRecord {
   /** Hash of `block`; both are saved before the first broadcast. */
   txHash?: string;
   block?: SignedStateBlock;
+  /** Left open by version 0.1.0 without its hash, so the ledger has to be searched for it. */
+  legacy?: boolean;
 }
 
 /** A signed payout that nodes refused. It may only be replaced on the same previous block. */
@@ -86,6 +88,8 @@ export interface WorkerLedgerEntry {
   owedRaw: string;
   paidTotalRaw: string;
   jobsCompleted: number;
+  /** Jobs whose result was proven: valid work, or an answer a quorum agreed on. */
+  verifiedJobs?: number;
   pendingPayout?: PendingPayoutRecord;
 }
 
@@ -128,20 +132,46 @@ export interface PreparedPayout {
   block: SignedStateBlock;
 }
 
+/** The confirmed state of the payout account that the next block is built on. */
+export interface PayoutChainHead {
+  frontier: string;
+  balanceRaw: bigint;
+  representative: string;
+  /** Hashes of the blocks after our last known one, newest first. */
+  passed: string[];
+}
+
+export interface PayoutSearchState {
+  /** Newest block examined, and where to go on downwards. */
+  top?: string;
+  next?: string;
+  examined: number;
+}
+
 /** A signer whose blocks can be saved before they are broadcast, so no crash can pay twice. */
 export interface DurablePayoutSigner extends MeshPayoutSigner {
-  /** Signs a payout on top of the verified chain without broadcasting it. */
-  prepare(params: { to: string; amountRaw: bigint; last?: SignedStateBlock }): Promise<PreparedPayout>;
+  /** Null when the account is not opened. Throws when nodes do not agree on a chain with `last`. */
+  chainHead(last?: SignedStateBlock): Promise<PayoutChainHead | null>;
+  /** Signs a payout on top of `head` without broadcasting it. */
+  prepare(params: { to: string; amountRaw: bigint; head: PayoutChainHead | null }): Promise<PreparedPayout>;
   broadcast(prepared: PreparedPayout): Promise<{ outcome: "accepted" | "rejected" | "unknown"; error: string }>;
-  /** included: on the ledger. replaced: another block took its place. open: nothing did yet. */
+  /** included: confirmed. replaced: another block took its place. open: nothing did yet. */
   chainStatus(prepared: PreparedPayout): Promise<"included" | "replaced" | "open" | "unknown">;
-  /** Searches the account's own chain for a payout whose hash was never saved. */
-  findPayment(params: { to: string; amountRaw: bigint; sinceSec: number }): Promise<string | null>;
-  /** Receives confirmed incoming funds and returns the amount received. */
-  receivePending(
-    last: SignedStateBlock | undefined,
-    onSigned: (signed: SignedStateBlock) => void
-  ): Promise<bigint>;
+  /**
+   * Continues the search of the account's own chain for a payout whose hash was never saved.
+   * absent: it is not on the chain up to `state.top`. unclear: a person has to look.
+   */
+  searchPayment(
+    params: { to: string; amountRaw: bigint; sinceSec: number },
+    state: PayoutSearchState
+  ): Promise<{ result: "found" | "absent" | "more" | "unclear"; hash?: string }>;
+  /** Receives confirmed incoming funds of at least `minRaw` each and returns the amount received. */
+  receivePending(params: {
+    last?: SignedStateBlock;
+    minRaw: bigint;
+    onHead: (head: PayoutChainHead) => void;
+    onReceived: (signed: SignedStateBlock) => void;
+  }): Promise<bigint>;
 }
 
 export interface MeshRouterOptions {
@@ -196,6 +226,8 @@ export interface MeshRouterOptions {
   corsOrigin?: string;
   /** Custom fetch implementation for testing. */
   fetchImpl?: typeof fetch;
+  /** Called when another router took over the ledger; this one then stops by itself. */
+  onLedgerLost?: () => void;
   /** Custom clock (unix seconds) for testing. */
   nowSeconds?: () => number;
 }

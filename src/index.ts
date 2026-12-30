@@ -9,3 +9,4 @@ export * from "./worker";
 export * from "./state-block";
 export * from "./verified-rpc";
 export * from "./client-ip";
+export * from "./payout-admin";

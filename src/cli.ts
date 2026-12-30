@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { NanoRpcPayoutSigner } from "./payout";
 import { parseDifficultyHex, POW_THRESHOLD_SEND, validateNanoWork } from "./pow";
+import { managePayouts } from "./payout-admin";
 import { createMeshRouter } from "./router";
 import { type WorkerCapability } from "./types";
 import { MeshWorkerAgent } from "./worker";
@@ -15,6 +17,7 @@ nano-mesh v${VERSION} — Self-Sustaining Nano402 GPU PoW & RPC Mesh
 SUBCOMMANDS:
   router                        Run the Nano402-monetized PoW & RPC mesh router
   worker                        Connect a GPU/CPU PoW or Nano node RPC worker
+  payouts --state-file <path>   List payouts the router could not settle, or decide one (see below)
   validate-work --hash <h> --work <w> [--difficulty <d>]  Verify Nano PoW locally
 
 ENV VARS (immediately scrubbed from process.env on startup):
@@ -25,7 +28,7 @@ ENV VARS (immediately scrubbed from process.env on startup):
 ROUTER OPTIONS:
   --pay-to <nano_addr>          Receiving address (default: the payout account, if a payout seed is set)
   --verify-rpc <urls>           Comma-separated RPC URL(s) to verify client payments
-  --verify-rpc-quorum <n>       RPC nodes that must confirm a payment (default: 2, or 1 with one URL)
+  --verify-rpc-quorum <n>       RPC nodes that must confirm a payment or payout (default: 2, or 1 with one URL)
   --work-price <xno>            Price per work_generate call (default: 0.00005)
   --rpc-price <xno>             Price per RPC call (default: 0.00001)
   --worker-share-bps <0..10000> Worker revenue share in bps (default: 9000 = 90%)
@@ -49,6 +52,14 @@ WORKER OPTIONS:
   --cpu-work                    Enable CPU fallback PoW (dev/light thresholds)
   --node-rpc <url>              Local Nano node RPC URL (for rpc capability)
   --concurrency <n>             Max concurrent jobs (default: 4)
+
+PAYOUTS OPTIONS (stop the router first; nothing changes without --confirm):
+  --worker <addr> --mark paid   The open payout to this worker is on the ledger
+  --worker <addr> --mark unpaid Owe it again. PAYS TWICE if it is on the ledger after all
+  --forget-last-block           Take the nodes' word for the payout account's last block. Only when
+                                the router keeps reporting that their chain lacks its last block
+  --confirm                     Make the change
+
   -v, --version                 Show version
   -h, --help                    Show this help
 `);
@@ -120,6 +131,11 @@ async function main() {
   let nodeRpcUrl: string | undefined;
   let maxConcurrency = 4;
 
+  let worker: string | undefined;
+  let mark: "paid" | "unpaid" | undefined;
+  let forgetLastBlock = false;
+  let confirm = false;
+
   let hash: string | undefined;
   let work: string | undefined;
   let difficulty: string | undefined;
@@ -132,6 +148,14 @@ async function main() {
     }
     if (arg === "--free") {
       freeMode = true;
+      continue;
+    }
+    if (arg === "--forget-last-block") {
+      forgetLastBlock = true;
+      continue;
+    }
+    if (arg === "--confirm") {
+      confirm = true;
       continue;
     }
     if (arg === "--dev-pow") {
@@ -233,6 +257,13 @@ async function main() {
         }
         maxConcurrency = Number(val);
         break;
+      case "--worker":
+        worker = val;
+        break;
+      case "--mark":
+        if (val !== "paid" && val !== "unpaid") throw new Error("--mark must be 'paid' or 'unpaid'");
+        mark = val;
+        break;
       case "--hash":
         hash = val;
         break;
@@ -251,6 +282,13 @@ async function main() {
     if (!hash || !work) throw new Error("--hash and --work are required");
     const threshold = difficulty ? parseDifficultyHex(difficulty) : POW_THRESHOLD_SEND;
     console.log(JSON.stringify(validateNanoWork(hash, work, threshold), (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+    return;
+  }
+
+  if (cmd === "payouts") {
+    if (!stateFile) throw new Error("--state-file is required for 'payouts'");
+    if (!existsSync(stateFile)) throw new Error(`No state file at ${stateFile}`);
+    for (const line of managePayouts({ stateFile, worker, mark, forgetLastBlock, confirm })) console.log(line);
     return;
   }
 
@@ -292,6 +330,7 @@ async function main() {
       host,
       port,
       corsOrigin,
+      onLedgerLost: () => process.exit(1),
     });
     console.log(`[nano-mesh router] HTTP: ${router.url}`);
     console.log(`[nano-mesh router] Worker WS: ${router.wsUrl}`);

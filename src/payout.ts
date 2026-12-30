@@ -1,7 +1,7 @@
 import { computeStateBlockHash } from "./blake2b";
 import { block, tools, wallet } from "./nano-web";
 import { generateLocalWork, POW_THRESHOLD_DEV, POW_THRESHOLD_RECEIVE, POW_THRESHOLD_SEND, validateNanoWork } from "./pow";
-import { addressKey, ZERO_HASH, type BroadcastOutcome } from "./state-block";
+import { addressKey, LegacyBlockError, ZERO_HASH, type BroadcastOutcome } from "./state-block";
 import type { MeshLedgerStore } from "./store";
 import {
   HEX_128_RE,
@@ -11,13 +11,22 @@ import {
   rawToXno,
   type DurablePayoutSigner,
   type MeshPayoutSigner,
+  type PayoutChainHead,
+  type PayoutSearchState,
   type PreparedPayout,
   type SignedStateBlock,
 } from "./types";
 import { VerifiedRpc } from "./verified-rpc";
 
-/** How many of our own blocks to walk back when looking for a payout. */
+/** How many blocks after our last known one to accept, and to search in one go. */
 const MAX_CHAIN_WALK = 1000;
+/** Bounds for one round of receiving, so that nobody can hold up payouts with many small sends. */
+const MAX_RECEIVES = 10;
+const RECEIVE_BUDGET_MS = 20_000;
+/** Smallest amount worth receiving: 0.000001 XNO. */
+const MIN_RECEIVE_RAW = 10n ** 24n;
+/** Node clocks may be this far off when a payout is dated. */
+const CLOCK_SLACK_SEC = 300;
 const RETRY_INTERVAL_MS = 30_000;
 
 export class AmbiguousBroadcastError extends Error {
@@ -38,8 +47,17 @@ export interface NanoRpcPayoutSignerOptions {
   devPow?: boolean;
   fetchImpl?: typeof fetch;
   rpcTimeoutMs?: number;
-  /** Distinct RPC nodes that must confirm an incoming payment (default: 2, or 1 with one URL). */
+  /**
+   * Distinct RPC nodes that must agree on the payout account's last block and confirm every
+   * payment in or out (default: 2, or 1 with one URL).
+   */
   rpcQuorum?: number;
+  /** Pause between looks for the confirmation of a block just sent (default: 500 ms). */
+  confirmPollMs?: number;
+  /** Epoch signers of a network other than the live one. */
+  epochSigners?: Readonly<Record<string, string>>;
+  /** Blocks examined per round when looking for a payout of version 0.1.0 (default: 1000). */
+  searchBlocks?: number;
 }
 
 function hashOf(signed: SignedStateBlock): string {
@@ -56,6 +74,7 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
   private readonly rpc: VerifiedRpc;
   private readonly workUrls: string[];
   private readonly devPow: boolean;
+  private readonly searchBlocks: number;
   private sendQueue: Promise<unknown> = Promise.resolve();
   private lastSent?: SignedStateBlock;
 
@@ -103,7 +122,10 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
       quorum: options.rpcQuorum,
       fetchImpl: options.fetchImpl,
       timeoutMs: options.rpcTimeoutMs,
+      confirmPollMs: options.confirmPollMs,
+      epochSigners: options.epochSigners,
     });
+    this.searchBlocks = options.searchBlocks ?? MAX_CHAIN_WALK;
     this.workUrls = (options.workUrl ?? options.rpcUrl).split(",").map((s) => s.trim()).filter(Boolean);
     this.devPow = options.devPow === true;
   }
@@ -129,37 +151,67 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
   }
 
   /**
-   * The state to build the next block on. It comes from a hash-verified block, or from our own
-   * last block when the node has not caught up with it yet.
+   * The state to build the next block on: a genuine block that a quorum of nodes confirms as the
+   * last one, and that is our own last block or follows it. Nodes that lag behind by that one
+   * block get it again. Anything else is refused, because a payout on it could never confirm.
    */
-  private async chainHead(last?: SignedStateBlock): Promise<{
-    frontier: string;
-    balanceRaw: bigint;
-    representative: string;
-  } | null> {
+  public async chainHead(last?: SignedStateBlock): Promise<PayoutChainHead | null> {
     const head = await this.rpc.getFrontier(this.address);
-    if (last && head?.hash !== hashOf(last) && (head?.hash ?? ZERO_HASH) === last.previous.toUpperCase()) {
-      const before = head?.balanceRaw ?? 0n;
-      const subtype = !head ? "open" : BigInt(last.balance) < before ? "send" : "receive";
-      const { outcome, error } = await this.rpc.broadcast(last, hashOf(last), subtype);
-      if (outcome !== "accepted") {
-        throw new Error(`The previous block is not on the ledger yet (${error}); not signing another one`);
+    const asHead = (b: { balanceRaw: bigint; representative: string }, frontier: string, passed: string[]) => ({
+      frontier,
+      balanceRaw: b.balanceRaw,
+      // An account opened by an epoch block has no representative.
+      representative: addressKey(b.representative) === ZERO_HASH ? this.address : b.representative,
+      passed,
+    });
+    if (!last) {
+      // Blocks that were released before the first one confirmed can only be near the top.
+      const passed: string[] = [];
+      for (let cursor = head; cursor && passed.length < 20; ) {
+        passed.push(cursor.hash);
+        if (cursor.previous === ZERO_HASH) break;
+        try {
+          cursor = await this.rpc.getBlock(cursor.previous);
+        } catch (err) {
+          if (err instanceof LegacyBlockError) break;
+          throw err;
+        }
       }
-      return { frontier: hashOf(last), balanceRaw: BigInt(last.balance), representative: last.representative };
+      return head && asHead(head, head.hash, passed);
     }
-    return head
-      ? { frontier: head.hash, balanceRaw: head.balanceRaw, representative: head.representative }
-      : null;
+    const lastHash = hashOf(last);
+    if ((head?.hash ?? ZERO_HASH) === last.previous.toUpperCase()) {
+      const balanceRaw = BigInt(last.balance);
+      const subtype = !head ? "open" : balanceRaw < head.balanceRaw ? "send" : "receive";
+      const { outcome, error } = await this.rpc.broadcast(last, lastHash, subtype);
+      if (outcome !== "accepted") {
+        throw new Error(`Our last block ${lastHash} is not confirmed any more (${error}); not signing another one`);
+      }
+      return asHead({ balanceRaw, representative: last.representative }, lastHash, []);
+    }
+    const passed: string[] = [];
+    let cursor = head;
+    while (cursor && cursor.hash !== lastHash && cursor.previous !== ZERO_HASH && passed.length < MAX_CHAIN_WALK) {
+      passed.push(cursor.hash);
+      cursor = await this.rpc.getBlock(cursor.previous);
+    }
+    if (!head || cursor?.hash !== lastHash) {
+      throw new Error(
+        `The nodes' chain of ${this.address} does not contain our last block ${lastHash}; not signing. ` +
+          "If this lasts, see 'nano-mesh payouts --help'"
+      );
+    }
+    return asHead(head, head.hash, passed);
   }
 
   public async prepare(params: {
     to: string;
     amountRaw: bigint;
-    last?: SignedStateBlock;
+    head: PayoutChainHead | null;
   }): Promise<PreparedPayout> {
+    const { head } = params;
     if (!isValidNanoAddress(params.to)) throw new Error("Invalid recipient Nano address");
     if (params.amountRaw <= 0n) throw new Error("Payout amount must be positive");
-    const head = await this.chainHead(params.last);
     if (!head) throw new Error("Payout account is not opened: it has no received funds yet");
     if (head.balanceRaw < params.amountRaw) throw new Error("Insufficient payout balance");
     const work = await this.getWork(head.frontier, POW_THRESHOLD_SEND);
@@ -189,14 +241,14 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
   }
 
   public async chainStatus(prepared: PreparedPayout): Promise<"included" | "replaced" | "open" | "unknown"> {
-    if ((await this.rpc.blockExists(prepared.hash)) === true) return "included";
+    if ((await this.rpc.holders(prepared.hash)).confirmed >= this.rpc.quorum) return "included";
     const previous = prepared.block.previous.toUpperCase();
     let cursor = await this.rpc.getFrontier(this.address);
-    if (cursor?.hash === previous) return "open";
+    if ((cursor?.hash ?? ZERO_HASH) === previous) return "open";
     for (let i = 0; cursor && i < MAX_CHAIN_WALK; i++) {
+      // The block these nodes confirm follows ours, so ours is confirmed as well.
       if (cursor.hash === prepared.hash) return "included";
-      if (cursor.previous === prepared.hash) return "included";
-      // Another block already follows the same previous block, so ours can never be added.
+      // Another confirmed block follows the same previous block, so ours can never be added.
       if (cursor.previous === previous) return "replaced";
       if (cursor.previous === ZERO_HASH) return "unknown";
       cursor = await this.rpc.getBlock(cursor.previous);
@@ -204,56 +256,92 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
     return "unknown";
   }
 
-  public async findPayment(params: {
-    to: string;
-    amountRaw: bigint;
-    sinceSec: number;
-  }): Promise<string | null> {
-    const heads = new Map<string, number>();
-    for (const url of this.rpc.urls) {
+  /**
+   * One step of the search. Blocks are immutable and named by hash, so any node can supply
+   * them. Their dates are not, so a date counts only when a quorum of nodes puts it on the
+   * same side.
+   */
+  public async searchPayment(
+    params: { to: string; amountRaw: bigint; sinceSec: number },
+    state: PayoutSearchState
+  ): Promise<{ result: "found" | "absent" | "more" | "unclear"; hash?: string }> {
+    const toKey = addressKey(params.to);
+    const start = await this.rpc.getFrontier(this.address);
+    if (!start) return { result: "absent" };
+    const isDated = async (hash: string, test: (t: number) => boolean) =>
+      (await this.rpc.seenTimes(hash)).filter((t) => t > 0 && test(t)).length >= this.rpc.quorum;
+
+    type Step = { result: "found" | "unclear" | "end"; hash?: string } | { next: string };
+    const examine = async (hash: string): Promise<Step> => {
+      const cur = await this.rpc.getBlock(hash);
+      if (cur.previous === ZERO_HASH) return { result: "end" };
+      let prev;
       try {
-        const info = await this.rpc.call(url, { action: "account_info", account: this.address });
-        if (typeof info.frontier === "string") {
-          const hash = info.frontier.toUpperCase();
-          heads.set(hash, (heads.get(hash) ?? 0) + 1);
+        prev = await this.rpc.getBlock(cur.previous);
+      } catch (err) {
+        // Version 0.1.0 could only pay with state blocks, so it is not further down.
+        if (err instanceof LegacyBlockError) return { result: "end" };
+        throw err;
+      }
+      const isMatch = cur.link === toKey && prev.balanceRaw - cur.balanceRaw === params.amountRaw;
+      if (isMatch && (await isDated(hash, (t) => t >= params.sinceSec))) return { result: "found", hash };
+      if (isMatch || state.examined % 25 === 0) {
+        if (await isDated(hash, (t) => t < params.sinceSec - CLOCK_SLACK_SEC)) return { result: "end" };
+        // An equal payout dated just before this one: maybe it, maybe an earlier one.
+        if (isMatch) return { result: "unclear", hash };
+      }
+      return { next: cur.previous };
+    };
+
+    // First whatever was added on top since the last round, then further down.
+    if (state.top && state.top !== start.hash) {
+      let hash = start.hash;
+      for (let i = 0; hash !== state.top; i++) {
+        const step = i < this.searchBlocks ? await examine(hash) : { result: "end" as const };
+        if ("next" in step) {
+          hash = step.next;
+          continue;
         }
-      } catch {
-        // Fewer votes
+        if (step.result !== "end") return { result: step.result, hash: step.hash };
+        // Too much is new: search again from the top.
+        state.top = undefined;
+        break;
       }
     }
-    const start = [...heads].find(([, votes]) => votes >= this.rpc.quorum)?.[0];
-    if (!start) throw new Error("RPC nodes do not agree on the payout account's last block");
-    const toKey = addressKey(params.to);
-    let cursor = await this.rpc.getBlockWithTime(start);
-    if (cursor.block.accountKey !== addressKey(this.address)) {
-      throw new Error("RPC nodes returned another account's block");
+    if (!state.top) {
+      state.next = start.hash;
+      state.examined = 0;
     }
-    for (let i = 0; i < MAX_CHAIN_WALK; i++) {
-      const { block: cur, seenAt } = cursor;
-      if (seenAt > 0 && seenAt < params.sinceSec - 300) return null;
-      if (cur.previous === ZERO_HASH) return null;
-      const prev = await this.rpc.getBlockWithTime(cur.previous);
-      if (cur.link === toKey && prev.block.balanceRaw - cur.balanceRaw === params.amountRaw) return cur.hash;
-      cursor = prev;
+    state.top = start.hash;
+    for (let i = 0; state.next !== undefined; i++) {
+      if (i >= this.searchBlocks) return { result: "more" };
+      const step = await examine(state.next);
+      state.examined++;
+      if ("next" in step) state.next = step.next;
+      else if (step.result === "end") state.next = undefined;
+      else return { result: step.result, hash: step.hash };
     }
-    throw new Error(`No match in the last ${MAX_CHAIN_WALK} blocks of the payout account`);
+    return { result: "absent" };
   }
 
-  public async receivePending(
-    last: SignedStateBlock | undefined,
-    onSigned: (signed: SignedStateBlock) => void
-  ): Promise<bigint> {
-    const listed = await this.rpc.listReceivable(this.address, 20);
+  public async receivePending(params: {
+    last?: SignedStateBlock;
+    minRaw: bigint;
+    onHead: (head: PayoutChainHead) => void;
+    onReceived: (signed: SignedStateBlock) => void;
+  }): Promise<bigint> {
+    const stopAt = Date.now() + RECEIVE_BUDGET_MS;
+    const listed = await this.rpc.listReceivable(this.address, 4 * MAX_RECEIVES, params.minRaw);
     let received = 0n;
-    let previous = last;
+    let count = 0;
+    let last = params.last;
     for (const hash of listed) {
+      if (count >= MAX_RECEIVES || Date.now() > stopAt) break;
       const payment = await this.rpc.verifyIncoming(hash, this.address);
-      if (!payment) continue;
-      const head = (await this.chainHead(previous)) ?? {
-        frontier: ZERO_HASH,
-        balanceRaw: 0n,
-        representative: this.address,
-      };
+      if (!payment || payment.amountRaw < params.minRaw) continue;
+      const known = await this.chainHead(last);
+      if (known) params.onHead(known);
+      const head = known ?? { frontier: ZERO_HASH, balanceRaw: 0n, representative: this.address };
       const root = head.frontier === ZERO_HASH ? addressKey(this.address)! : head.frontier;
       const work = await this.getWork(root, POW_THRESHOLD_RECEIVE);
       const signed = block.receive(
@@ -272,9 +360,11 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
         throw new Error("Refusing to send a receive block with an unexpected balance");
       }
       const { outcome, error } = await this.rpc.broadcast(signed, hashOf(signed), "receive");
-      if (outcome !== "accepted") throw new Error(`Receiving ${hash} failed (${outcome}): ${error}`);
-      onSigned(signed);
-      previous = signed;
+      count++;
+      if (outcome === "rejected") continue; // Already received, for instance
+      if (outcome !== "accepted") throw new Error(`Receiving ${hash} is not confirmed: ${error}`);
+      params.onReceived(signed);
+      last = signed;
       received += payment.amountRaw;
     }
     return received;
@@ -286,7 +376,7 @@ export class NanoRpcPayoutSigner implements DurablePayoutSigner {
    */
   public send(params: { to: string; amountRaw: bigint }) {
     const run = async () => {
-      const prepared = await this.prepare({ ...params, last: this.lastSent });
+      const prepared = await this.prepare({ ...params, head: await this.chainHead(this.lastSent) });
       const { outcome, error } = await this.broadcast(prepared);
       if (outcome === "rejected") throw new Error(`Payout rejected: ${error}`);
       if (outcome === "unknown") {
@@ -312,9 +402,13 @@ function isDurable(signer: MeshPayoutSigner): signer is DurablePayoutSigner {
 
 /**
  * Pays workers from one account, one block at a time. A signed payout is saved before it is
- * broadcast. Its amount is owed again only once the chain proves that block can never confirm,
- * or once every node refused it and nothing follows its previous block yet, so any replacement
- * excludes the original.
+ * broadcast, and booked as paid once a quorum of nodes confirms it.
+ *
+ * Why an amount that is owed again cannot be paid twice: it becomes owed again only when
+ * another confirmed block took the place of the signed one, or when a quorum refused it. In the second case it might still turn up. But the next block is signed on a
+ * confirmed head that contains our last confirmed block. That head is either the same previous
+ * block, so that only one of the two can ever confirm, or it has the old block below it, and
+ * then `adopt` books the old one as paid before anything is signed.
  */
 export class MeshPayoutEngine {
   private readonly store: MeshLedgerStore;
@@ -325,14 +419,21 @@ export class MeshPayoutEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private pass: Promise<void> | null = null;
   private closed = false;
+  private readonly minReceiveRaw: bigint;
+  private readonly searches = new Map<string, PayoutSearchState>();
+  private readonly reported = new Set<string>();
 
   constructor(options: {
     store: MeshLedgerStore;
     signer?: MeshPayoutSigner;
     minPayoutRaw: bigint;
+    /** Smaller incoming amounts stay receivable (default and minimum: 0.000001 XNO). */
+    minReceiveRaw?: bigint;
     nowSeconds?: () => number;
     onEvent?: (msg: string) => void;
   }) {
+    const minReceive = options.minReceiveRaw ?? 0n;
+    this.minReceiveRaw = minReceive > MIN_RECEIVE_RAW ? minReceive : MIN_RECEIVE_RAW;
     this.store = options.store;
     this.signer = options.signer;
     this.minPayoutRaw = options.minPayoutRaw;
@@ -377,21 +478,34 @@ export class MeshPayoutEngine {
   private async runPass(): Promise<void> {
     const signer = this.signer!;
     if (isDurable(signer)) {
-      await this.exclusive(async () => {
-        if (this.closed || !(await this.settleOpenPayouts(signer))) return;
+      const isClear = await this.exclusive(async () => {
+        if (this.closed || !(await this.settleOpenPayouts(signer))) return false;
         try {
-          const received = await signer.receivePending(this.store.lastPayoutBlock, (signed) =>
-            this.store.setLastPayoutBlock(signed)
-          );
+          const received = await signer.receivePending({
+            last: this.store.lastPayoutBlock,
+            minRaw: this.minReceiveRaw,
+            onHead: (head) => this.adopt(head),
+            onReceived: (signed) => this.store.setLastPayoutBlock(signed),
+          });
           if (received > 0n) this.onEvent?.(`Received ${rawToXno(received)} XNO into the payout account`);
         } catch (err) {
           this.report("Receiving funds failed", err);
         }
+        return true;
       });
+      if (!isClear) return;
     }
     for (const w of this.store.listWorkers()) {
       if (this.closed) return;
       if (!w.pendingPayout && BigInt(w.owedRaw) >= this.minPayoutRaw) await this.maybePayout(w.address);
+    }
+    if (isDurable(signer)) await this.settleLegacyPayouts(signer);
+  }
+
+  /** Books released payouts that turned up on the chain after all. */
+  private adopt(head: PayoutChainHead): void {
+    for (const hash of head.passed) {
+      if (this.store.reviveReleasedPayout(hash)) this.onEvent?.(`Payout ${hash} was confirmed after all`);
     }
   }
 
@@ -399,24 +513,9 @@ export class MeshPayoutEngine {
   private async settleOpenPayouts(signer: DurablePayoutSigner): Promise<boolean> {
     for (const w of this.store.listWorkers()) {
       const p = w.pendingPayout;
-      if (!p) continue;
+      // Without a signed block of ours in between, others can be paid.
+      if (!p?.block || !p.txHash) continue;
       try {
-        if (!p.block || !p.txHash) {
-          // Saved by version 0.1.0, which did not keep the block. Look for it on our own chain.
-          const found = await signer.findPayment({
-            to: w.address,
-            amountRaw: BigInt(p.amountRaw),
-            sinceSec: p.ts,
-          });
-          if (found) this.store.commitPayout(w.address, p.id);
-          else this.store.releasePayout(w.address, p.id);
-          this.onEvent?.(
-            found
-              ? `Earlier payout to ${w.address} found on the ledger (${found})`
-              : `Earlier payout to ${w.address} never reached the ledger; the amount is owed again`
-          );
-          continue;
-        }
         if (!(await this.settle(signer, w.address, p.id, { hash: p.txHash, block: p.block }))) return false;
       } catch (err) {
         this.report(`Payout to ${w.address} is still unresolved`, err);
@@ -424,6 +523,54 @@ export class MeshPayoutEngine {
       }
     }
     return true;
+  }
+
+  /**
+   * Payouts that version 0.1.0 left open without their hash. Searching our chain takes several
+   * rounds if it is long, and holds up nobody else. When the payout is not there, it is signed
+   * anew directly on the last block searched: whatever 0.1.0 signed was built on that block or
+   * an older one, so it is shut out as soon as the new block confirms.
+   */
+  private async settleLegacyPayouts(signer: DurablePayoutSigner): Promise<void> {
+    for (const w of this.store.listWorkers()) {
+      const p = w.pendingPayout;
+      if (!p || p.block || this.closed) continue;
+      const amountRaw = BigInt(p.amountRaw);
+      const search = this.searches.get(p.id) ?? { examined: 0 };
+      this.searches.set(p.id, search);
+      try {
+        const { result, hash } = await signer.searchPayment({ to: w.address, amountRaw, sinceSec: p.ts }, search);
+        if (result === "more") continue;
+        if (result === "unclear") {
+          if (!this.reported.has(p.id)) {
+            this.reported.add(p.id);
+            this.onEvent?.(
+              `Payout of ${rawToXno(amountRaw)} XNO to ${w.address} may be ${hash}, or that may be an earlier one. ` +
+                "Look it up and decide with 'nano-mesh payouts'"
+            );
+          }
+          continue;
+        }
+        await this.exclusive(async () => {
+          if (this.closed || this.store.getWorker(w.address)?.pendingPayout?.id !== p.id) return;
+          if (result === "found") {
+            this.store.commitPayout(w.address, p.id);
+            this.onEvent?.(`Earlier payout to ${w.address} found on the ledger (${hash})`);
+            return;
+          }
+          if (!(await this.settleOpenPayouts(signer))) return;
+          const head = await signer.chainHead(this.store.lastPayoutBlock);
+          if (!head || head.frontier !== search.top) return; // Search the new blocks first
+          this.adopt(head);
+          const prepared = await signer.prepare({ to: w.address, amountRaw, head });
+          this.store.attachPayoutBlock(w.address, p.id, prepared);
+          this.onEvent?.(`Earlier payout to ${w.address} never reached the ledger; paying it now`);
+          await this.settle(signer, w.address, p.id, prepared, true);
+        });
+      } catch (err) {
+        this.report(`Earlier payout to ${w.address} is still unresolved`, err);
+      }
+    }
   }
 
   /** Brings one saved payout to an end. Returns false while its fate is unknown. */
@@ -434,7 +581,8 @@ export class MeshPayoutEngine {
     prepared: PreparedPayout,
     isNew = false
   ): Promise<boolean> {
-    let status = isNew ? ("open" as const) : await signer.chainStatus(prepared);
+    // Sending the identical block again is harmless, so do it even when nodes disagree.
+    let status = isNew ? ("open" as const) : await signer.chainStatus(prepared).catch(() => "unknown" as const);
     if (status === "open" || status === "unknown") {
       const { outcome, error } = await signer.broadcast(prepared);
       if (outcome === "accepted") status = "included";
@@ -453,8 +601,6 @@ export class MeshPayoutEngine {
       this.store.commitPayout(address, payoutId, prepared.block);
       return true;
     }
-    // The next block we sign either sits on the same previous block, which shuts this one out
-    // for good, or sits on this one, in which case the store counts it as paid after all.
     this.store.releasePayout(address, payoutId, prepared.hash);
     return true;
   }
@@ -471,24 +617,24 @@ export class MeshPayoutEngine {
 
   private async payDurably(signer: DurablePayoutSigner, address: string) {
     const owed = BigInt(this.store.getWorker(address)?.owedRaw ?? "0");
-    const hasOpen = this.store.listWorkers().some((w) => w.pendingPayout);
+    const hasOpen = this.store.listWorkers().some((w) => w.pendingPayout?.block);
     if (!hasOpen && (owed < this.minPayoutRaw || owed <= 0n)) return { paid: false };
     if (!(await this.settleOpenPayouts(signer))) return { paid: false };
 
-    const amountRaw = BigInt(this.store.getWorker(address)?.owedRaw ?? "0");
+    const entry = this.store.getWorker(address);
+    if (!entry || entry.pendingPayout) return { paid: false };
+    const amountRaw = BigInt(entry.owedRaw);
     if (amountRaw < this.minPayoutRaw || amountRaw <= 0n) return { paid: false };
     let prepared: PreparedPayout;
     try {
-      prepared = await signer.prepare({ to: address, amountRaw, last: this.store.lastPayoutBlock });
+      const head = await signer.chainHead(this.store.lastPayoutBlock);
+      if (head) this.adopt(head);
+      // Booking an older payout may have changed what is owed.
+      if (this.store.getWorker(address)?.owedRaw !== amountRaw.toString()) return { paid: false };
+      prepared = await signer.prepare({ to: address, amountRaw, head });
     } catch (err) {
-      // Nothing was signed, so the amount simply stays owed.
+      // Nothing was saved or broadcast, so the amount simply stays owed.
       this.report(`Payout to ${address} not started`, err);
-      return { paid: false };
-    }
-    if (this.store.reviveReleasedPayout(prepared.block.previous)) {
-      // A block that every node claimed to refuse is on the ledger after all: count it as paid
-      // and drop the new block, which was never broadcast.
-      this.onEvent?.(`Payout ${prepared.block.previous} was accepted after all`);
       return { paid: false };
     }
     const id = this.store.reservePreparedPayout(address, amountRaw, this.nowSeconds(), prepared);

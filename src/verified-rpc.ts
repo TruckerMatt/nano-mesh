@@ -1,5 +1,6 @@
 import {
   addressKey,
+  assertGenuine,
   isDefiniteRejection,
   LegacyBlockError,
   verifyStateBlockInfo,
@@ -42,8 +43,6 @@ export interface IncomingPayment {
   /** Upper-case hex public key of the sender. */
   senderKey: string;
   amountRaw: bigint;
-  /** Unix seconds at which a node first saw the block; undefined when no node says. */
-  seenAt?: number;
 }
 
 export interface VerifiedRpcOptions {
@@ -52,6 +51,28 @@ export interface VerifiedRpcOptions {
   quorum?: number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Pause between looks for the confirmation of a block just sent (default: 500 ms). */
+  confirmPollMs?: number;
+  /** Epoch link -> public key of its signer. Only needed for networks other than the live one. */
+  epochSigners?: Readonly<Record<string, string>>;
+}
+
+const CONFIRM_POLLS = 10;
+
+/** One entry per node: https://x and https://x/ are the same one. */
+export function distinctUrls(urls: string): string[] {
+  const seen = new Map<string, string>();
+  for (const url of urls.split(",").map((s) => s.trim()).filter(Boolean)) {
+    let key = url;
+    try {
+      const u = new URL(url);
+      key = `${u.protocol}//${u.host.replace(/\.(?=:|$)/, "")}${u.pathname.replace(/\/+$/, "")}${u.search}`;
+    } catch {
+      // Fails when it is called
+    }
+    if (!seen.has(key)) seen.set(key, url);
+  }
+  return [...seen.values()];
 }
 
 /**
@@ -63,15 +84,19 @@ export class VerifiedRpc {
   public readonly quorum: number;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly confirmPollMs: number;
+  private readonly epochSigners?: Readonly<Record<string, string>>;
 
   constructor(options: VerifiedRpcOptions) {
-    this.urls = [...new Set(options.urls.split(",").map((s) => s.trim()).filter(Boolean))];
+    this.urls = distinctUrls(options.urls);
     if (this.urls.length === 0) throw new Error("At least one Nano RPC URL is required");
     const quorum = options.quorum ?? Math.min(2, this.urls.length);
     if (!Number.isInteger(quorum) || quorum < 1 || quorum > this.urls.length) {
       throw new Error("RPC quorum must be between 1 and the number of distinct RPC URLs");
     }
     this.quorum = quorum;
+    this.confirmPollMs = options.confirmPollMs ?? 500;
+    this.epochSigners = options.epochSigners;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 8000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
@@ -126,56 +151,105 @@ export class VerifiedRpc {
     return this.firstValid(async (url) => verifyStateBlockInfo(await this.blockInfo(url, hash), hash));
   }
 
-  /** Also returns when this node first saw the block, which the hash does not cover. */
-  public getBlockWithTime(hash: string): Promise<{ block: VerifiedStateBlock; seenAt: number }> {
-    return this.firstValid(async (url) => {
-      const info = await this.blockInfo(url, hash);
-      return { block: verifyStateBlockInfo(info, hash), seenAt: Number(info.local_timestamp) || 0 };
-    });
+  /** Throws unless the block's account signed it, or it is a genuine epoch block. */
+  public assertGenuine(block: VerifiedStateBlock): Promise<void> {
+    return assertGenuine(block, (hash) => this.getGenuineBlock(hash), this.epochSigners);
   }
 
-  /** The account's last block, proven by hash, or null when the account is not opened yet. */
-  public async getFrontier(address: string): Promise<VerifiedStateBlock | null> {
-    const key = addressKey(address);
+  /** The signature is not part of the hash, so a node may add a wrong one: then ask the next. */
+  private getGenuineBlock(hash: string): Promise<VerifiedStateBlock> {
     return this.firstValid(async (url) => {
-      const info = await this.call(url, { action: "account_info", account: address });
-      if (typeof info.error === "string") {
-        if (/account not found/i.test(info.error)) return null;
-        throw new Error(`account_info failed: ${info.error}`);
-      }
-      if (typeof info.frontier !== "string" || !HEX_64_RE.test(info.frontier)) {
-        throw new Error("account_info returned no valid frontier");
-      }
-      const block = verifyStateBlockInfo(await this.blockInfo(url, info.frontier), info.frontier);
-      if (block.accountKey !== key) {
-        throw new Error("account_info returned the frontier of another account");
-      }
+      const block = verifyStateBlockInfo(await this.blockInfo(url, hash), hash);
+      await this.assertGenuine(block);
       return block;
     });
   }
 
-  /** False means every node answered that it does not know the block. */
-  public async blockExists(hash: string): Promise<boolean | "unknown"> {
-    let missing = 0;
-    for (const url of this.urls) {
-      try {
-        const info = await this.blockInfo(url, hash);
-        if (typeof info.error === "string") {
-          if (/block not found/i.test(info.error)) missing++;
-          continue;
-        }
-        verifyStateBlockInfo(info, hash);
-        return true;
-      } catch {
-        // Try the next node
+  /**
+   * Asks all nodes at once and returns the first answer that `quorum` of them give, so a slow
+   * or lying node neither decides nor delays the result.
+   */
+  private agreed<T>(what: string, read: (url: string) => Promise<T>, keyOf: (value: T) => string): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const votes = new Map<string, number>();
+      let open = this.urls.length;
+      let reason = "";
+      for (const url of this.urls) {
+        read(url)
+          .then(
+            (value) => {
+              const key = keyOf(value);
+              votes.set(key, (votes.get(key) ?? 0) + 1);
+              if (votes.get(key)! >= this.quorum) resolve(value);
+            },
+            (err) => {
+              reason = ` (${err instanceof Error ? err.message : String(err)})`;
+            }
+          )
+          .finally(() => {
+            if (--open === 0) reject(new Error(`Fewer than ${this.quorum} RPC nodes agree on ${what}${reason}`));
+          });
       }
-    }
-    return missing === this.urls.length ? false : "unknown";
+    });
   }
 
   /**
-   * Sends one signed block to every node. Only a refusal by all of them counts as rejected;
-   * a lost reply or "Old block" is looked up by the locally computed hash first.
+   * The account's last block as `quorum` nodes confirm it, or null when they agree that the
+   * account is not opened. Its hash, signature and owner are checked here.
+   */
+  public getFrontier(address: string): Promise<VerifiedStateBlock | null> {
+    const key = addressKey(address);
+    return this.agreed(
+      `the last block of ${address}`,
+      async (url) => {
+        const info = await this.call(url, { action: "account_info", account: address });
+        if (typeof info.error === "string") {
+          if (/account not found/i.test(info.error)) return null;
+          throw new Error(`account_info failed: ${info.error}`);
+        }
+        if (typeof info.frontier !== "string" || !HEX_64_RE.test(info.frontier)) {
+          throw new Error("account_info returned no valid frontier");
+        }
+        const reply = await this.blockInfo(url, info.frontier);
+        const block = verifyStateBlockInfo(reply, info.frontier);
+        if (block.accountKey !== key) {
+          throw new Error("account_info returned the frontier of another account");
+        }
+        if (reply.confirmed !== true && reply.confirmed !== "true") {
+          throw new Error("the last block is not confirmed yet");
+        }
+        await this.assertGenuine(block);
+        return block;
+      },
+      (block) => block?.hash ?? "unopened"
+    );
+  }
+
+  /** How many nodes have the block, and how many of them confirm it. Stops at a quorum. */
+  public holders(hash: string): Promise<{ held: number; confirmed: number }> {
+    return new Promise((resolve) => {
+      let held = 0;
+      let confirmed = 0;
+      let open = this.urls.length;
+      for (const url of this.urls) {
+        this.blockInfo(url, hash)
+          .then((info) => {
+            verifyStateBlockInfo(info, hash);
+            held++;
+            if (info.confirmed === true || info.confirmed === "true") confirmed++;
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (--open === 0 || confirmed >= this.quorum) resolve({ held, confirmed });
+          });
+      }
+    });
+  }
+
+  /**
+   * Sends one signed block to every node. "accepted" means `quorum` nodes confirm it.
+   * "rejected" means a quorum refused it for good and at most the other nodes claim to have it;
+   * the same block may still turn up later. Anything else is "unknown".
    */
   public async broadcast(
     block: SignedStateBlock,
@@ -183,48 +257,102 @@ export class VerifiedRpc {
     subtype: "send" | "receive" | "open"
   ): Promise<{ outcome: BroadcastOutcome; error: string }> {
     let refusals = 0;
-    let accepted = false;
+    let taken = 0;
     let error = "no RPC node answered";
-    for (const url of this.urls) {
-      try {
-        const reply = await this.call(url, { action: "process", json_block: "true", subtype, block });
-        if (typeof reply.hash === "string" && reply.hash.toUpperCase() === hash) {
-          accepted = true;
-          continue;
-        }
-        error = typeof reply.error === "string" ? reply.error : "unexpected process reply";
-        if (typeof reply.error === "string" && isDefiniteRejection(reply.error)) refusals++;
-      } catch (err) {
-        error = err instanceof Error ? err.message : String(err);
+    await new Promise<void>((resolve) => {
+      let open = this.urls.length;
+      for (const url of this.urls) {
+        this.call(url, { action: "process", json_block: "true", subtype, block })
+          .then(
+            (reply) => {
+              if (typeof reply.hash === "string" && reply.hash.toUpperCase() === hash) {
+                taken++;
+                return;
+              }
+              const text = typeof reply.error === "string" ? reply.error : "unexpected process reply";
+              if (/^old block/i.test(text)) taken++;
+              else error = text;
+              if (typeof reply.error === "string" && isDefiniteRejection(text)) refusals++;
+            },
+            (err) => {
+              error = err instanceof Error ? err.message : String(err);
+            }
+          )
+          .finally(() => {
+            if (--open === 0 || taken >= this.quorum) resolve();
+          });
       }
+    });
+    let seen = await this.holders(hash);
+    // One node that claims to have a refused block must not hold it open for ever.
+    const isRejected = () => refusals >= this.quorum && seen.held <= this.urls.length - this.quorum;
+    for (let i = 0; i < CONFIRM_POLLS && seen.held > 0 && !isRejected() && seen.confirmed < this.quorum; i++) {
+      await new Promise((resolve) => setTimeout(resolve, this.confirmPollMs));
+      seen = await this.holders(hash);
     }
-    if (accepted || (await this.blockExists(hash)) === true) return { outcome: "accepted", error: "" };
-    return { outcome: refusals === this.urls.length ? "rejected" : "unknown", error };
+    if (seen.confirmed >= this.quorum) return { outcome: "accepted", error: "" };
+    if (seen.held > 0) error = `only ${seen.confirmed} of ${this.quorum} needed nodes confirm it (${error})`;
+    return { outcome: isRejected() ? "rejected" : "unknown", error };
   }
 
-  public listReceivable(address: string, count: number): Promise<string[]> {
-    return this.firstValid(async (url) => {
-      const data = await this.call(url, {
-        action: "receivable",
-        account: address,
-        count,
-        source: "true",
-        include_only_confirmed: "true",
-      });
-      if (typeof data.error === "string") {
-        if (/account not found/i.test(data.error)) return [];
-        throw new Error(`receivable failed: ${data.error}`);
-      }
-      if (data.blocks === "") return [];
-      if (!data.blocks || typeof data.blocks !== "object") {
-        throw new Error("receivable returned no block list");
-      }
-      const hashes = Array.isArray(data.blocks) ? data.blocks : Object.keys(data.blocks);
-      if (!hashes.every((h) => typeof h === "string" && HEX_64_RE.test(h))) {
-        throw new Error("receivable returned a malformed block list");
-      }
-      return (hashes as string[]).map((h) => h.toUpperCase());
-    });
+  /**
+   * When each node that has the block first saw it, in Unix seconds; 0 when it does not say.
+   * A node that was synchronised later reports a later time than the real one.
+   */
+  public async seenTimes(hash: string): Promise<number[]> {
+    const times = await Promise.all(
+      this.urls.map(async (url) => {
+        try {
+          const info = await this.blockInfo(url, hash);
+          verifyStateBlockInfo(info, hash);
+          const t = Number(info.local_timestamp);
+          return Number.isSafeInteger(t) && t > 0 ? t : 0;
+        } catch {
+          return null;
+        }
+      })
+    );
+    return times.filter((t): t is number => t !== null);
+  }
+
+  /** Receivable blocks that `quorum` nodes list, so one node cannot keep us busy with false ones. */
+  public async listReceivable(address: string, count: number, minRaw = 1n): Promise<string[]> {
+    const lists = await Promise.allSettled(
+      this.urls.map(async (url) => {
+        const data = await this.call(url, {
+          action: "receivable",
+          account: address,
+          count,
+          threshold: minRaw.toString(),
+          source: "true",
+          include_only_confirmed: "true",
+        });
+        if (typeof data.error === "string") {
+          if (/account not found/i.test(data.error)) return [];
+          throw new Error(`receivable failed: ${data.error}`);
+        }
+        if (data.blocks === "") return [];
+        if (!data.blocks || typeof data.blocks !== "object") {
+          throw new Error("receivable returned no block list");
+        }
+        const hashes = Array.isArray(data.blocks) ? data.blocks : Object.keys(data.blocks);
+        if (!hashes.every((h) => typeof h === "string" && HEX_64_RE.test(h))) {
+          throw new Error("receivable returned a malformed block list");
+        }
+        return (hashes as string[]).slice(0, count).map((h) => h.toUpperCase());
+      })
+    );
+    const votes = new Map<string, number>();
+    let answers = 0;
+    for (const l of lists) {
+      if (l.status !== "fulfilled") continue;
+      answers++;
+      for (const h of new Set(l.value)) votes.set(h, (votes.get(h) ?? 0) + 1);
+    }
+    if (answers < this.quorum) {
+      throw (lists.find((l) => l.status === "rejected") as PromiseRejectedResult).reason;
+    }
+    return [...votes].filter(([, n]) => n >= this.quorum).map(([h]) => h);
   }
 
   /**
@@ -237,7 +365,6 @@ export class VerifiedRpc {
     const key = addressKey(address);
     let senderKey = "";
     let amountRaw: bigint | undefined;
-    let seenAt: number | undefined;
     let confirmations = 0;
     const legacyVotes = new Map<string, number>();
     for (const url of this.urls) {
@@ -245,11 +372,10 @@ export class VerifiedRpc {
         const info = await this.blockInfo(url, upper);
         const block = verifyStateBlockInfo(info, upper);
         if (block.link !== key || block.previous === ZERO_HASH) return null;
+        await this.assertGenuine(block);
         if (info.confirmed !== true && info.confirmed !== "true") continue;
         senderKey = block.accountKey;
         confirmations++;
-        const seen = Number(info.local_timestamp);
-        if (Number.isSafeInteger(seen) && seen > 0) seenAt = Math.min(seenAt ?? seen, seen);
         if (amountRaw === undefined) {
           try {
             const prev = verifyStateBlockInfo(await this.blockInfo(url, block.previous), block.previous);
@@ -278,6 +404,6 @@ export class VerifiedRpc {
       if (agreed) amountRaw = BigInt(agreed[0]);
     }
     if (amountRaw === undefined || confirmations < this.quorum) return null;
-    return { hash: upper, senderKey, amountRaw, ...(seenAt !== undefined ? { seenAt } : {}) };
+    return { hash: upper, senderKey, amountRaw };
   }
 }

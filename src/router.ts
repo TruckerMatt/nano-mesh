@@ -31,8 +31,11 @@ import {
 import { VerifiedRpc, type IncomingPayment } from "./verified-rpc";
 
 const MAX_BODY_BYTES = 64 * 1024;
+// Tokens carry their expiry only, so these also date them. Keep them as they are.
 const TOPUP_INTENT_TTL_SEC = 600;
 const CHALLENGE_TTL_SEC = 180;
+/** Node clocks may be this far behind ours. */
+const CLOCK_SLACK_SEC = 30;
 const HTTP_RATE_MAX = 30;
 const HTTP_RATE_WINDOW_MS = 10_000;
 /** A failed call is refunded, so it uses up this many calls of the rate limit instead. */
@@ -131,9 +134,12 @@ function uniqueAmount(baseRaw: bigint): bigint {
   return baseRaw + (BigInt(`0x${randomBytes(16).toString("hex")}`) % AMOUNT_OFFSET_RANGE) + 1n;
 }
 
-/** The text a payer signs with the sending account's key to claim a payment of another amount. */
-export function paymentClaimMessage(txHash: string, intentToken: string): string {
-  return `nano-mesh claim ${txHash.toUpperCase()} for ${intentToken}`;
+/**
+ * The text a payer signs with the sending account's key to claim a payment of another amount.
+ * `token` is the top-up intent or the payment challenge.
+ */
+export function paymentClaimMessage(txHash: string, token: string): string {
+  return `nano-mesh claim ${txHash.toUpperCase()} for ${token}`;
 }
 
 function readJsonBody(
@@ -188,10 +194,10 @@ function readJsonBody(
 }
 
 /** Whoever can sign with the sending account's key made the payment, whatever its amount. */
-function signedBySender(payment: IncomingPayment, intentToken: string, signature: string | undefined): boolean {
+function signedBySender(payment: IncomingPayment, token: string, signature: string | undefined): boolean {
   if (!signature) return false;
   try {
-    return tools.verify(payment.senderKey, signature, paymentClaimMessage(payment.hash, intentToken));
+    return tools.verify(payment.senderKey, signature, paymentClaimMessage(payment.hash, token));
   } catch {
     return false;
   }
@@ -242,12 +248,22 @@ export async function createMeshRouter(
 
   if (minDifficulty > maxDifficulty) throw new Error("minDifficulty must be <= maxDifficulty");
 
-  const releaseLock = options.stateFile ? lockStateFile(options.stateFile) : () => {};
+  let ledgerLost = false;
+  let instance: MeshRouterInstance | undefined;
+  const lock = options.stateFile
+    ? lockStateFile(options.stateFile, () => {
+        ledgerLost = true;
+        console.error("[nano-mesh] Another router took over the state file; stopping");
+        void Promise.resolve(instance?.close())
+          .catch(() => {})
+          .finally(() => options.onLedgerLost?.());
+      })
+    : undefined;
   let store: MeshLedgerStore;
   try {
-    store = new MeshLedgerStore({ stateFile: options.stateFile, nowSeconds });
+    store = new MeshLedgerStore({ stateFile: options.stateFile, nowSeconds, beforeWrite: lock?.assertHeld });
   } catch (err) {
-    releaseLock();
+    lock?.release();
     throw err;
   }
   const pool = new MeshWorkerPool({
@@ -256,12 +272,14 @@ export async function createMeshRouter(
     maxDifficulty,
     strictQuorum,
     allowSameIpQuorum: options.allowSameIpQuorum,
-    priorJobs: (address) => store.getWorker(address)?.jobsCompleted ?? 0,
+    priorJobs: (address) => store.getWorker(address)?.verifiedJobs ?? 0,
   });
   const payoutEngine = new MeshPayoutEngine({
     store,
     signer: options.payoutSigner,
     minPayoutRaw,
+    // Every real payment is at least the price of a call.
+    minReceiveRaw: workPriceRaw < rpcPriceRaw ? workPriceRaw : rpcPriceRaw,
     nowSeconds,
     onEvent: (msg) => console.log(`[nano-mesh payout] ${msg}`),
   });
@@ -320,7 +338,19 @@ export async function createMeshRouter(
       .finally(() => payoutsQueued.delete(address));
   };
 
-  const creditWorkersForJob = (workerAddresses: string[], priceRaw: bigint) => {
+  /**
+   * Whether a payment was made after `issuedAt`. Without this, the signature of its sender could
+   * turn any earlier payment to this address into credit. The time a node reports is its own
+   * word, so at least two must give one, and the earliest counts.
+   */
+  const isPaidSince = async (txHash: string, issuedAt: number): Promise<boolean> => {
+    const times = await verifyRpc.seenTimes(txHash);
+    return times.length >= Math.max(2, verifyRpc.quorum) && Math.min(...times) >= issuedAt - CLOCK_SLACK_SEC;
+  };
+  const TOO_OLD =
+    "The payment is older than this token, or fewer than two RPC nodes know when it was made, so its signature cannot be accepted";
+
+  const creditWorkersForJob = (workerAddresses: string[], priceRaw: bigint, verified: boolean) => {
     if (priceRaw <= 0n || workerAddresses.length === 0) return;
     const totalShare = (priceRaw * BigInt(workerShareBps)) / 10_000n;
     const perWorker = totalShare / BigInt(workerAddresses.length);
@@ -330,7 +360,7 @@ export async function createMeshRouter(
       amountRaw: perWorker + (i === 0 ? remainder : 0n),
     }));
     // Atomic single-write batch credit across all quorum winners.
-    store.creditWorkersBatch(credits);
+    store.creditWorkersBatch(credits, verified);
     for (const addr of workerAddresses) {
       requestPayout(normalizeNanoAddress(addr));
     }
@@ -348,7 +378,7 @@ export async function createMeshRouter(
       if (options.corsOrigin !== "*") res.setHeader("Vary", "Origin");
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Nano402-Session, X-Nano402-Proof, X-Nano402-Challenge-Token"
+        "Content-Type, Authorization, X-Nano402-Session, X-Nano402-Proof, X-Nano402-Challenge-Token, X-Nano402-Sender-Signature"
       );
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       res.setHeader(
@@ -579,8 +609,9 @@ export async function createMeshRouter(
         }
         const payment = await verifyRpc.verifyIncoming(txKey, payTo);
         if (!payment) return "UNVERIFIED";
-        if (payment.amountRaw !== amountRaw && !signedBySender(payment, intentToken, senderSignature)) {
-          return payment;
+        if (payment.amountRaw !== amountRaw) {
+          if (!signedBySender(payment, intentToken, senderSignature)) return payment;
+          if (!(await isPaidSince(txKey, (intent.expiresAt as number) - TOPUP_INTENT_TTL_SEC))) return "TOO_OLD";
         }
         return store.claimTxAndCreditSession({
           txHash: txKey,
@@ -596,6 +627,8 @@ export async function createMeshRouter(
         sendJson(res, 402, {
           error: "Confirmed Nano send payment not verified. If you have paid, try again shortly instead of paying again",
         });
+      } else if (outcome === "TOO_OLD") {
+        sendJson(res, 402, { error: TOO_OLD });
       } else if ("senderKey" in outcome) {
         sendJson(res, 402, {
           error: "The payment has another amount than this intent asked for. To claim it, sign claimMessage with the sending account's key and send the signature as senderSignature",
@@ -722,17 +755,26 @@ export async function createMeshRouter(
             .digest("hex")
             .slice(0, 20)}`;
           const amountRaw = BigInt(ch.amountRaw);
+          const issuedAt = ch.expiresAt - CHALLENGE_TTL_SEC;
+          const signature = req.headers["x-nano402-sender-signature"];
+          if (signature !== undefined && !(typeof signature === "string" && HEX_128_RE.test(signature))) {
+            sendJson(res, 400, { error: "X-Nano402-Sender-Signature must be 128 hex characters" });
+            return;
+          }
           const problem = await store.withLock(`tx:${txKey}`, async () => {
             if (store.hasClaimedTx(txKey)) {
               return store.claimedBySession(txKey) === directSessionId ? null : "REPLAY";
             }
             const payment = await verifyRpc.verifyIncoming(txKey, payTo);
             if (!payment) return "UNVERIFIED";
-            if (payment.amountRaw !== amountRaw) return "AMOUNT";
+            if (payment.amountRaw !== amountRaw) {
+              if (!signedBySender(payment, challengeToken, signature)) return payment;
+              if (!(await isPaidSince(txKey, issuedAt))) return "TOO_OLD";
+            }
             store.claimTxAndCreditSession({
               txHash: txKey,
               sessionId: directSessionId,
-              amountRaw,
+              amountRaw: payment.amountRaw,
               nowSec: nowSeconds(),
             });
             return null;
@@ -741,12 +783,23 @@ export async function createMeshRouter(
             sendJson(res, 409, { error: "Payment proof already used" });
             return;
           }
+          if (problem === "UNVERIFIED") {
+            sendJson(res, 402, {
+              error: "Payment proof not verified. If you have paid, try again shortly instead of paying again",
+            });
+            return;
+          }
+          if (problem === "TOO_OLD") {
+            sendJson(res, 402, { error: TOO_OLD });
+            return;
+          }
           if (problem) {
             sendJson(res, 402, {
               error:
-                problem === "AMOUNT"
-                  ? "The payment has another amount than this challenge asked for. Claim it into a session: POST /api/sessions/topup/intent, then /api/sessions/topup/verify with senderSignature"
-                  : "Payment proof not verified. If you have paid, try again shortly instead of paying again",
+                "The payment has another amount than this challenge asked for. To use it, sign claimMessage with the sending account's key and repeat the call with the signature as X-Nano402-Sender-Signature",
+              paidRaw: problem.amountRaw.toString(),
+              expectedRaw: amountRaw.toString(),
+              claimMessage: paymentClaimMessage(txKey, challengeToken),
             });
             return;
           }
@@ -852,7 +905,7 @@ export async function createMeshRouter(
         return;
       }
       try {
-        creditWorkersForJob(result.workerAddresses, freeMode ? 0n : priceRaw);
+        creditWorkersForJob(result.workerAddresses, freeMode ? 0n : priceRaw, isWork || result.quorumVerified === true);
       } catch (err) {
         // The client has paid and gets the answer either way.
         console.error(`[nano-mesh] Could not credit workers: ${err instanceof Error ? err.message : String(err)}`);
@@ -914,7 +967,7 @@ export async function createMeshRouter(
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", (err) => {
-      releaseLock();
+      lock?.release();
       reject(err);
     });
     server.listen(port, host, () => {
@@ -930,33 +983,40 @@ export async function createMeshRouter(
   const hostPart = formatHostForUrl(displayHost);
   const httpBase = `http://${hostPart}:${actualPort}`;
 
-  return {
+  const close = async (): Promise<void> => {
+    pool.close();
+    // A payout in progress is saved, so it is safe to leave it to the next start.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      payoutEngine.close(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CLOSE_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      store.close();
+    } catch (err) {
+      // The new owner of the file has everything that was saved.
+      if (!ledgerLost) throw err;
+    } finally {
+      lock?.release();
+    }
+  };
+  let closing: Promise<void> | undefined;
+  instance = {
     host,
     port: actualPort,
     url: httpBase,
     wsUrl: `ws://${hostPart}:${actualPort}/ws/worker`,
     store,
     pool,
-    close: async () => {
-      pool.close();
-      // A payout in progress is saved, so it is safe to leave it to the next start.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        payoutEngine.close(),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, CLOSE_TIMEOUT_MS);
-        }),
-      ]);
-      clearTimeout(timer);
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
-      server.closeIdleConnections?.();
-      server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      try {
-        store.close();
-      } finally {
-        releaseLock();
-      }
-    },
+    close: () => (closing ??= close()),
   };
+  if (ledgerLost) void instance.close().catch(() => {});
+  return instance;
 }
