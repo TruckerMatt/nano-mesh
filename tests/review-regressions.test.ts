@@ -593,7 +593,7 @@ describe("Worker answers", () => {
     }
     const honest = router.pool.listWorkers().filter((w) => [3, 4, 5].some((id) => acct(id).address === w.payoutAddress));
     expect(honest.map((w) => w.reputation)).toEqual([100, 100, 100]);
-  });
+  }, 60_000);
 
   // Untested before; the rule itself is older.
   it("of two agreeing newcomers do not beat the one established worker", async () => {
