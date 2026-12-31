@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { NanoRpcPayoutSigner } from "./payout";
 import { parseDifficultyHex, POW_THRESHOLD_SEND, validateNanoWork } from "./pow";
+import { managePayouts } from "./payout-admin";
 import { createMeshRouter } from "./router";
 import { type WorkerCapability } from "./types";
 import { MeshWorkerAgent } from "./worker";
@@ -15,6 +17,7 @@ nano-mesh v${VERSION} — Self-Sustaining Nano402 GPU PoW & RPC Mesh
 SUBCOMMANDS:
   router                        Run the Nano402-monetized PoW & RPC mesh router
   worker                        Connect a GPU/CPU PoW or Nano node RPC worker
+  payouts --state-file <path>   List payouts the router could not settle, or decide one (see below)
   validate-work --hash <h> --work <w> [--difficulty <d>]  Verify Nano PoW locally
 
 ENV VARS (immediately scrubbed from process.env on startup):
@@ -23,13 +26,17 @@ ENV VARS (immediately scrubbed from process.env on startup):
   NANO_MESH_WORKER_TOKEN        Optional shared token for worker registration auth
 
 ROUTER OPTIONS:
-  --pay-to <nano_addr>          Router receiving Nano address (required)
+  --pay-to <nano_addr>          Receiving address (default: the payout account, if a payout seed is set)
   --verify-rpc <urls>           Comma-separated RPC URL(s) to verify client payments
+  --verify-rpc-quorum <n>       RPC nodes that must confirm a payment or payout (default: 2, or 1 with one URL)
   --work-price <xno>            Price per work_generate call (default: 0.00005)
   --rpc-price <xno>             Price per RPC call (default: 0.00001)
   --worker-share-bps <0..10000> Worker revenue share in bps (default: 9000 = 90%)
   --min-payout <xno>            Auto-payout threshold per worker (default: 0.001)
   --quorum <1..5>               Consensus quorum for critical reads (default: 2)
+  --strict-quorum <on|off>      Refuse critical calls without a full quorum (default: on)
+  --trusted-proxy <ip,cidr>     Reverse proxies whose X-Forwarded-For is believed (default: none)
+  --rpc-rate <n>                Paid calls per session and per IP in 10 seconds (default: 200)
   --free                        Disable Nano402 payment checks (local dev only)
   --dev-pow                     Use local dev PoW for payouts (nano-devnet)
   --state-file <path>           Atomic 0600 JSON ledger file
@@ -45,6 +52,14 @@ WORKER OPTIONS:
   --cpu-work                    Enable CPU fallback PoW (dev/light thresholds)
   --node-rpc <url>              Local Nano node RPC URL (for rpc capability)
   --concurrency <n>             Max concurrent jobs (default: 4)
+
+PAYOUTS OPTIONS (stop the router first; nothing changes without --confirm):
+  --worker <addr> --mark paid   The open payout to this worker is on the ledger
+  --worker <addr> --mark unpaid Owe it again. PAYS TWICE if it is on the ledger after all
+  --forget-last-block           Take the nodes' word for the payout account's last block. Only when
+                                the router keeps reporting that their chain lacks its last block
+  --confirm                     Make the change
+
   -v, --version                 Show version
   -h, --help                    Show this help
 `);
@@ -97,6 +112,10 @@ async function main() {
   let workerShareBps = 9000;
   let minPayoutXno = "0.001";
   let rpcQuorum = 2;
+  let strictQuorum = true;
+  let trustedProxies: string[] = [];
+  let verifyRpcQuorum: number | undefined;
+  let rpcRateMax: number | undefined;
   let freeMode = false;
   let devPow = false;
   let stateFile: string | undefined;
@@ -112,6 +131,11 @@ async function main() {
   let nodeRpcUrl: string | undefined;
   let maxConcurrency = 4;
 
+  let worker: string | undefined;
+  let mark: "paid" | "unpaid" | undefined;
+  let forgetLastBlock = false;
+  let confirm = false;
+
   let hash: string | undefined;
   let work: string | undefined;
   let difficulty: string | undefined;
@@ -124,6 +148,14 @@ async function main() {
     }
     if (arg === "--free") {
       freeMode = true;
+      continue;
+    }
+    if (arg === "--forget-last-block") {
+      forgetLastBlock = true;
+      continue;
+    }
+    if (arg === "--confirm") {
+      confirm = true;
       continue;
     }
     if (arg === "--dev-pow") {
@@ -159,6 +191,21 @@ async function main() {
       case "--quorum":
         if (!/^\d+$/.test(val) || Number(val) < 1 || Number(val) > 5) throw new Error("--quorum must be 1..5");
         rpcQuorum = Number(val);
+        break;
+      case "--strict-quorum":
+        if (val !== "on" && val !== "off") throw new Error("--strict-quorum must be 'on' or 'off'");
+        strictQuorum = val === "on";
+        break;
+      case "--trusted-proxy":
+        trustedProxies = val.split(",").map((s) => s.trim()).filter(Boolean);
+        break;
+      case "--verify-rpc-quorum":
+        if (!/^[1-9]\d?$/.test(val)) throw new Error("--verify-rpc-quorum must be a positive number");
+        verifyRpcQuorum = Number(val);
+        break;
+      case "--rpc-rate":
+        if (!/^[1-9]\d{0,6}$/.test(val)) throw new Error("--rpc-rate must be a positive number");
+        rpcRateMax = Number(val);
         break;
       case "--state-file":
         stateFile = val;
@@ -210,6 +257,13 @@ async function main() {
         }
         maxConcurrency = Number(val);
         break;
+      case "--worker":
+        worker = val;
+        break;
+      case "--mark":
+        if (val !== "paid" && val !== "unpaid") throw new Error("--mark must be 'paid' or 'unpaid'");
+        mark = val;
+        break;
       case "--hash":
         hash = val;
         break;
@@ -231,8 +285,14 @@ async function main() {
     return;
   }
 
+  if (cmd === "payouts") {
+    if (!stateFile) throw new Error("--state-file is required for 'payouts'");
+    if (!existsSync(stateFile)) throw new Error(`No state file at ${stateFile}`);
+    for (const line of managePayouts({ stateFile, worker, mark, forgetLastBlock, confirm })) console.log(line);
+    return;
+  }
+
   if (cmd === "router") {
-    if (!payTo) throw new Error("--pay-to <nano_addr> is required for 'router'");
     if (!sessionSecret) throw new Error("Missing NANO_MESH_SESSION_SECRET environment variable");
     if (freeMode && !isLoopbackHost(host)) {
       throw new Error("--free mode is restricted to loopback hosts (127.0.0.1 / ::1 / localhost)");
@@ -241,8 +301,15 @@ async function main() {
       console.warn('[nano-mesh router] Warning: --cors "*" allows any origin to call the router.');
     }
     const payoutSigner = payoutSeed
-      ? new NanoRpcPayoutSigner({ seed: payoutSeed, rpcUrl: verifyRpcUrl, devPow })
+      ? new NanoRpcPayoutSigner({ seed: payoutSeed, rpcUrl: verifyRpcUrl, rpcQuorum: verifyRpcQuorum, devPow })
       : undefined;
+    payTo ??= payoutSigner?.address;
+    if (!payTo) throw new Error("--pay-to <nano_addr> is required for 'router' without a payout seed");
+    if (payoutSigner && payTo.replace(/^xrb_/, "nano_") !== payoutSigner.address) {
+      console.warn(
+        `[nano-mesh router] Warning: clients pay ${payTo}, but workers are paid from ${payoutSigner.address}. Move funds there yourself, or leave out --pay-to.`
+      );
+    }
     const router = await createMeshRouter({
       payTo,
       sessionSecret,
@@ -254,11 +321,16 @@ async function main() {
       workerShareBps,
       minPayoutXno,
       rpcQuorum,
+      strictQuorum,
+      trustedProxies,
+      verifyRpcQuorum,
+      rpcRateMax,
       freeMode,
       stateFile,
       host,
       port,
       corsOrigin,
+      onLedgerLost: () => process.exit(1),
     });
     console.log(`[nano-mesh router] HTTP: ${router.url}`);
     console.log(`[nano-mesh router] Worker WS: ${router.wsUrl}`);

@@ -35,6 +35,10 @@ export function normalizeNanoAddress(address: string): string {
   return address;
 }
 
+/** Largest node reply a worker may forward, and the frame size the router accepts for it. */
+export const MAX_WORKER_REPLY_BYTES = 1024 * 1024;
+export const MAX_WORKER_FRAME_BYTES = MAX_WORKER_REPLY_BYTES + 64 * 1024;
+
 export type WorkerCapability = "work" | "rpc";
 
 export interface WorkerInfo {
@@ -50,11 +54,33 @@ export interface WorkerInfo {
   jobsFailed: number;
 }
 
+export interface SignedStateBlock {
+  type: "state";
+  account: string;
+  previous: string;
+  representative: string;
+  balance: string;
+  link: string;
+  signature: string;
+  work: string;
+}
+
 export interface PendingPayoutRecord {
   id: string;
   amountRaw: string;
   ts: number;
+  /** Hash of `block`; both are saved before the first broadcast. */
   txHash?: string;
+  block?: SignedStateBlock;
+  /** Left open by version 0.1.0 without its hash, so the ledger has to be searched for it. */
+  legacy?: boolean;
+}
+
+/** A signed payout that nodes refused. It may only be replaced on the same previous block. */
+export interface ReleasedPayoutRecord {
+  address: string;
+  amountRaw: string;
+  txHash: string;
 }
 
 export interface WorkerLedgerEntry {
@@ -62,6 +88,8 @@ export interface WorkerLedgerEntry {
   owedRaw: string;
   paidTotalRaw: string;
   jobsCompleted: number;
+  /** Jobs whose result was proven: valid work, or an answer a quorum agreed on. */
+  verifiedJobs?: number;
   pendingPayout?: PendingPayoutRecord;
 }
 
@@ -70,6 +98,8 @@ export interface PrepaidSessionRecord {
   balanceRaw: string;
   createdAt: number;
   updatedAt: number;
+  /** Raised to revoke every token issued before (absent = 0). */
+  tokenVersion?: number;
 }
 
 export interface SerializedMeshState {
@@ -79,6 +109,14 @@ export interface SerializedMeshState {
   workers: WorkerLedgerEntry[];
   totalJobsCompleted: number;
   totalPaidRaw: string;
+  /** [claimed at, session credited] for each entry of claimedTxHashes. Absent in 0.1.0 files. */
+  claimDetails?: Array<[number, string | null]>;
+  /** Identifies the journal file that continues this snapshot. */
+  journalId?: string;
+  lastPayoutBlock?: SignedStateBlock;
+  releasedPayouts?: ReleasedPayoutRecord[];
+  /** Hashes of all payouts ever counted as paid. Absent in files of older versions. */
+  settledPayouts?: string[];
 }
 
 export interface MeshPayoutSigner {
@@ -89,6 +127,53 @@ export interface MeshPayoutSigner {
     amountXno: string;
     to: string;
   }>;
+}
+
+export interface PreparedPayout {
+  hash: string;
+  block: SignedStateBlock;
+}
+
+/** The confirmed state of the payout account that the next block is built on. */
+export interface PayoutChainHead {
+  frontier: string;
+  balanceRaw: bigint;
+  representative: string;
+  /** Hashes of the blocks after our last known one, newest first. */
+  passed: string[];
+}
+
+export interface PayoutSearchState {
+  /** Newest block examined, and where to go on downwards. */
+  top?: string;
+  next?: string;
+  examined: number;
+}
+
+/** A signer whose blocks can be saved before they are broadcast, so no crash can pay twice. */
+export interface DurablePayoutSigner extends MeshPayoutSigner {
+  /** Null when the account is not opened. Throws when nodes do not agree on a chain with `last`. */
+  chainHead(last?: SignedStateBlock): Promise<PayoutChainHead | null>;
+  /** Signs a payout on top of `head` without broadcasting it. */
+  prepare(params: { to: string; amountRaw: bigint; head: PayoutChainHead | null }): Promise<PreparedPayout>;
+  broadcast(prepared: PreparedPayout): Promise<{ outcome: "accepted" | "rejected" | "unknown"; error: string }>;
+  /** included: confirmed. replaced: another block took its place. open: nothing did yet. */
+  chainStatus(prepared: PreparedPayout): Promise<"included" | "replaced" | "open" | "unknown">;
+  /**
+   * Continues the search of the account's own chain for a payout whose hash was never saved.
+   * absent: it is not on the chain up to `state.top`. unclear: a person has to look.
+   */
+  searchPayment(
+    params: { to: string; amountRaw: bigint; sinceSec: number },
+    state: PayoutSearchState
+  ): Promise<{ result: "found" | "absent" | "more" | "unclear"; hash?: string }>;
+  /** Receives confirmed incoming funds of at least `minRaw` each and returns the amount received. */
+  receivePending(params: {
+    last?: SignedStateBlock;
+    minRaw: bigint;
+    onHead: (head: PayoutChainHead) => void;
+    onReceived: (signed: SignedStateBlock) => void;
+  }): Promise<bigint>;
 }
 
 export interface MeshRouterOptions {
@@ -112,7 +197,7 @@ export interface MeshRouterOptions {
   minPayoutXno?: string;
   /** Quorum count for critical RPC queries (block_info, account_info, account_balance, etc.). Default: 2. */
   rpcQuorum?: number;
-  /** Require full quorum strictly (fail 503 if too few distinct workers online). Default: false. */
+  /** Refuse quorum actions (503) while too few distinct workers are online. Default: true. */
   strictQuorum?: boolean;
   /** Allow multiple workers from the same IP in a single quorum (local testing ONLY). Default: false. */
   allowSameIpQuorum?: boolean;
@@ -120,8 +205,17 @@ export interface MeshRouterOptions {
   minDifficulty?: string;
   /** Maximum allowed PoW difficulty hex (16-hex, default: "fffffff800000000"). */
   maxDifficulty?: string;
-  /** Verify client payment send amount against previous block balance delta. Default: false. */
+  /** @deprecated Payment amounts are always derived from hash-verified blocks; this is ignored. */
   verifyPreviousBalance?: boolean;
+  /** Distinct verifyRpcUrl nodes that must confirm a client payment (default: 2, or 1 with one URL). */
+  verifyRpcQuorum?: number;
+  /**
+   * IPs or CIDR ranges of reverse proxies whose X-Forwarded-For header is believed.
+   * The header is ignored on connections from anywhere else. Default: none.
+   */
+  trustedProxies?: string[];
+  /** Paid /rpc calls allowed per session, and per client IP, in 10 seconds. Default: 200. */
+  rpcRateMax?: number;
   /** Allow unauthenticated /rpc requests (local dev/testing). Default: false. */
   freeMode?: boolean;
   /** Path to atomic 0600 JSON ledger state file. */
@@ -134,6 +228,8 @@ export interface MeshRouterOptions {
   corsOrigin?: string;
   /** Custom fetch implementation for testing. */
   fetchImpl?: typeof fetch;
+  /** Called when another router took over the ledger; this one then stops by itself. */
+  onLedgerLost?: () => void;
   /** Custom clock (unix seconds) for testing. */
   nowSeconds?: () => number;
 }

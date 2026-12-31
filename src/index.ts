@@ -6,3 +6,7 @@ export * from "./payout";
 export * from "./pool";
 export * from "./router";
 export * from "./worker";
+export * from "./state-block";
+export * from "./verified-rpc";
+export * from "./client-ip";
+export * from "./payout-admin";

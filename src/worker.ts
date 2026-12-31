@@ -5,13 +5,14 @@ import {
   HEX_16_RE,
   HEX_64_RE,
   isValidNanoAddress,
+  MAX_WORKER_REPLY_BYTES,
   normalizeNanoAddress,
   type MeshWorkerOptions,
 } from "./types";
 
 const MAX_WS_PAYLOAD_BYTES = 256 * 1024;
-const MAX_RPC_RESPONSE_BYTES = 1024 * 1024;
-const MAX_WS_BUFFERED_BYTES = 512 * 1024;
+const MAX_RPC_RESPONSE_BYTES = MAX_WORKER_REPLY_BYTES;
+const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
 
 function assertValidWsUrl(rawUrl: string): string {
   let parsed: URL;
@@ -241,11 +242,11 @@ export class MeshWorkerAgent {
     if (this.closed || this.reconnectTimer) return;
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(30_000, this.reconnectDelay * 2);
+    // Keeps the process alive: nothing else does while there is no connection.
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
-    this.reconnectTimer.unref?.();
   }
 
   private reply(ws: WebSocket, obj: unknown): void {
@@ -324,6 +325,10 @@ export class MeshWorkerAgent {
           throw new Error(`Disallowed RPC action: ${String(body.action)}`);
         }
         const data = await postJsonBounded(this.fetchImpl, this.nodeRpcUrl, body, this.timeoutMs);
+        // A larger frame would make the router drop the connection.
+        if (Buffer.byteLength(JSON.stringify(data), "utf8") > MAX_WORKER_REPLY_BYTES) {
+          throw new Error("Node reply exceeds the size limit");
+        }
         this.reply(ws, { type: "job_result", jobId, ok: true, result: data });
         return;
       }

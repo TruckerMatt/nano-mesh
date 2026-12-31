@@ -1,15 +1,13 @@
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { computeStateBlockHash } from "../src/blake2b";
-import { block, wallet } from "../src/nano-web";
+import { wallet } from "../src/nano-web";
 import { POW_THRESHOLD_DEV, validateNanoWork } from "../src/pow";
 import { createMeshRouter, type MeshRouterInstance } from "../src/router";
-import { xnoToRaw } from "../src/types";
 import { MeshWorkerAgent } from "../src/worker";
+import { MockNode } from "./mock-node";
 
 const ROUTER_ADDR = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
-const CLIENT_SEED = "0000000000000000000000000000000000000000000000000000000000000033";
 const WORKER_1 = wallet.legacyAccounts("1".repeat(64), 0, 0)[0].address;
 const WORKER_2 = wallet.legacyAccounts("2".repeat(64), 0, 0)[0].address;
 const WORKER_3 = wallet.legacyAccounts("3".repeat(64), 0, 0)[0].address;
@@ -28,8 +26,7 @@ afterEach(async () => {
 
 describe("Nano Mesh E2E (Nano402 Billing + Verify-Before-Pay PoW + RPC Quorum + Payouts)", () => {
   it("rejects bad PoW workers, catches lying RPC worker via quorum, settles prepaid sessions, and auto-pays workers", async () => {
-    const clientAcct = wallet.legacyAccounts(CLIENT_SEED, 0, 0)[0];
-    let topupBlock: { hash: string; signed: unknown; amountRaw: bigint } | null = null;
+    const node = new MockNode();
     const workerPayouts: Array<{ to: string; amountRaw: bigint }> = [];
 
     router = await createMeshRouter({
@@ -54,18 +51,7 @@ describe("Nano Mesh E2E (Nano402 Billing + Verify-Before-Pay PoW + RPC Quorum + 
           };
         },
       },
-      fetchImpl: async (_url, init) => {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { hash?: string };
-        if (topupBlock && body.hash === topupBlock.hash) {
-          return Response.json({
-            confirmed: "true",
-            subtype: "send",
-            amount: topupBlock.amountRaw.toString(),
-            contents: topupBlock.signed,
-          });
-        }
-        return Response.json({ error: "Block not found" });
-      },
+      fetchImpl: node.fetch(),
       port: 0,
     });
 
@@ -115,27 +101,11 @@ describe("Nano Mesh E2E (Nano402 Billing + Verify-Before-Pay PoW + RPC Quorum + 
       body: JSON.stringify({ amountXno: "0.01" }),
     });
     const intent = (await intentRes.json()) as { intentToken: string; amountRaw: string };
-    const signedSend = block.send(
-      {
-        walletBalanceRaw: xnoToRaw("1.0").toString(),
-        fromAddress: clientAcct.address,
-        toAddress: ROUTER_ADDR,
-        representativeAddress: clientAcct.address,
-        frontier: "3".repeat(64),
-        amountRaw: intent.amountRaw,
-        work: "0123456789abcdef",
-      },
-      clientAcct.privateKey
-    );
-    topupBlock = {
-      hash: computeStateBlockHash(signedSend)!,
-      signed: signedSend,
-      amountRaw: BigInt(intent.amountRaw),
-    };
+    const topupHash = node.pay(ROUTER_ADDR, BigInt(intent.amountRaw));
     const verifyRes = await fetch(`${router.url}/api/sessions/topup/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ intentToken: intent.intentToken, txHash: topupBlock.hash }),
+      body: JSON.stringify({ intentToken: intent.intentToken, txHash: topupHash }),
     });
     expect(verifyRes.status).toBe(200);
     const { sessionToken } = (await verifyRes.json()) as { sessionToken: string };

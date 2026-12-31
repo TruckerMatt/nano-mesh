@@ -1,7 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import WebSocket from "ws";
 import { parseDifficultyHex, POW_THRESHOLD_DEV, POW_THRESHOLD_SEND, validateNanoWork } from "./pow";
-import { canonicalizeRpcResult, isAllowedRpcAction, QUORUM_RPC_ACTIONS } from "./rpc-policy";
+import { isAllowedRpcAction, processBlockHash, QUORUM_RPC_ACTIONS, readRpcReply, repliesConflict, type RpcReply } from "./rpc-policy";
 import {
   HEX_16_RE,
   isValidNanoAddress,
@@ -17,6 +17,13 @@ const BAN_DURATION_MS = 5 * 60_000;
 const JOB_TIMEOUT_MS = 12_000;
 const WS_RATE_LIMIT_PER_SEC = 40;
 const MAX_WS_ERRORS = 10;
+/** Verified jobs before an address counts as established. */
+const PROBATION_JOBS = 20;
+const MAX_REMEMBERED_ADDRESSES = 4096;
+/** Penalties. Each applies only when the worker itself is proven wrong or others did better. */
+const PENALTY_FALSE = 25;
+const PENALTY_OUTLIER = 10;
+const PENALTY_FAILED = 2;
 
 function sha256(s: string): Buffer {
   return createHash("sha256").update(s).digest();
@@ -35,12 +42,21 @@ interface WorkerSocketRecord extends WorkerInfo {
   ip: string;
 }
 
+interface AddressRecord {
+  reputation: number;
+  /** Jobs over all connections whose result was proven: valid work, or an agreed answer. */
+  completed: number;
+}
+
 export interface MeshWorkerPoolOptions {
   workerAuthToken?: string;
   minDifficulty?: bigint;
   maxDifficulty?: bigint;
+  /** Default: true. */
   strictQuorum?: boolean;
   allowSameIpQuorum?: boolean;
+  /** Verified jobs an address did before this process started (from the ledger). */
+  priorJobs?: (address: string) => number;
 }
 
 export class MeshWorkerPool {
@@ -53,7 +69,8 @@ export class MeshWorkerPool {
   private readonly pendingJobs = new Map<string, PendingJob>();
   private readonly connectionsByIp = new Map<string, number>();
   private openSockets = 0;
-  private readonly reputationByAddress = new Map<string, number>();
+  private readonly records = new Map<string, AddressRecord>();
+  private readonly priorJobs: (address: string) => number;
   private readonly bannedAddresses = new Map<string, number>();
   private readonly bannedIps = new Map<string, number>();
   private closed = false;
@@ -67,8 +84,9 @@ export class MeshWorkerPool {
     if (this.minDifficulty > this.maxDifficulty) {
       throw new Error("minDifficulty must be <= maxDifficulty");
     }
-    this.strictQuorum = options.strictQuorum === true;
+    this.strictQuorum = options.strictQuorum !== false;
     this.allowSameIpQuorum = options.allowSameIpQuorum === true;
+    this.priorJobs = options.priorJobs ?? (() => 0);
   }
 
   public listWorkers(): WorkerInfo[] {
@@ -126,21 +144,35 @@ export class MeshWorkerPool {
     }
   }
 
+  private record(address: string): AddressRecord {
+    let rec = this.records.get(address);
+    if (!rec) {
+      rec = { reputation: 100, completed: this.priorJobs(address) };
+      if (this.records.size >= MAX_REMEMBERED_ADDRESSES) {
+        const oldest = this.records.keys().next().value;
+        if (oldest !== undefined) this.records.delete(oldest);
+      }
+      this.records.set(address, rec);
+    }
+    return rec;
+  }
+
+  private isEstablished(worker: WorkerSocketRecord): boolean {
+    return this.record(worker.payoutAddress).completed >= PROBATION_JOBS;
+  }
+
   private penalize(worker: WorkerSocketRecord, penalty: number): void {
     worker.reputation = Math.max(0, worker.reputation - penalty);
     worker.jobsFailed++;
-    if (this.reputationByAddress.size > 4096) {
-      const oldest = this.reputationByAddress.keys().next().value;
-      if (oldest !== undefined) this.reputationByAddress.delete(oldest);
-    }
-    this.reputationByAddress.set(worker.payoutAddress, worker.reputation);
+    this.record(worker.payoutAddress).reputation = worker.reputation;
     if (worker.reputation <= 0) {
       const until = Date.now() + BAN_DURATION_MS;
       this.bannedAddresses.set(worker.payoutAddress, until);
       if (!this.allowSameIpQuorum) {
         this.bannedIps.set(worker.ip, until);
       }
-      this.reputationByAddress.delete(worker.payoutAddress);
+      // After the ban it starts over, whatever it did before.
+      this.records.set(worker.payoutAddress, { reputation: 100, completed: 0 });
       this.sendJson(worker.ws, { type: "error", message: "Disconnected due to low reputation" });
       try {
         worker.ws.close(1008, "Low reputation");
@@ -150,10 +182,13 @@ export class MeshWorkerPool {
     }
   }
 
-  private reward(worker: WorkerSocketRecord, latencyMs: number): void {
+  /** `verified`: the result was proven. Only that makes an address established. */
+  private reward(worker: WorkerSocketRecord, latencyMs: number, verified: boolean): void {
     worker.reputation = Math.min(100, worker.reputation + 1);
     worker.jobsCompleted++;
-    this.reputationByAddress.set(worker.payoutAddress, worker.reputation);
+    const rec = this.record(worker.payoutAddress);
+    rec.reputation = worker.reputation;
+    if (verified) rec.completed++;
     worker.ewmaLatencyMs =
       worker.jobsCompleted === 1
         ? latencyMs
@@ -298,7 +333,7 @@ export class MeshWorkerPool {
             : 4;
 
         // Preserve prior reputation across reconnects so lying workers cannot reset score.
-        const startingRep = this.reputationByAddress.get(payoutAddress) ?? 100;
+        const startingRep = this.record(payoutAddress).reputation;
         workerId = `wrk_${randomBytes(6).toString("hex")}`;
         clearTimeout(regTimer);
         this.workers.set(workerId, {
@@ -325,11 +360,11 @@ export class MeshWorkerPool {
         this.pendingJobs.delete(obj.jobId);
         clearTimeout(pending.timer);
         const w = this.workers.get(workerId);
+        // Whether a failure counts against the worker depends on how the others did.
         if (w) w.inFlight = Math.max(0, w.inFlight - 1);
         if (obj.ok === true && obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)) {
           pending.resolve(obj.result as Record<string, unknown>);
         } else {
-          if (w) this.penalize(w, 2);
           pending.reject(
             new Error(typeof obj.error === "string" ? obj.error : "Worker job failed")
           );
@@ -373,6 +408,43 @@ export class MeshWorkerPool {
     return limit !== undefined ? eligible.slice(0, limit) : eligible;
   }
 
+  /** Eligible RPC workers in random order, favouring a high reputation. */
+  private shuffledRpcWorkers(): WorkerSocketRecord[] {
+    return this.selectWorkers("rpc", new Set())
+      .map((worker) => ({
+        worker,
+        key: Math.pow((randomInt(0, 2 ** 32) + 1) / (2 ** 32 + 1), 100 / worker.reputation),
+      }))
+      .sort((a, b) => b.key - a.key)
+      .map((x) => x.worker);
+  }
+
+  /**
+   * Picks independent workers (distinct address and, normally, distinct IP) at random, so
+   * nobody can arrange to answer a given call. Established workers go first; one place goes
+   * to a newcomer, which has to earn its record next to them.
+   */
+  private pickQuorum(quorum: number): WorkerSocketRecord[] {
+    const size = Math.max(quorum, 3);
+    const all = this.shuffledRpcWorkers();
+    const established = all.filter((w) => this.isEstablished(w));
+    const newcomers = all.filter((w) => !this.isEstablished(w));
+    const picked: WorkerSocketRecord[] = [];
+    const take = (from: WorkerSocketRecord[], upTo: number) => {
+      for (const c of from) {
+        if (picked.length >= upTo) return;
+        const clash = picked.some(
+          (p) => p.payoutAddress === c.payoutAddress || (!this.allowSameIpQuorum && p.ip === c.ip)
+        );
+        if (!clash) picked.push(c);
+      }
+    };
+    take(established, newcomers.length > 0 ? Math.max(quorum, size - 1) : size);
+    take(newcomers, size);
+    take(established, size);
+    return picked;
+  }
+
   private sendJob(
     worker: WorkerSocketRecord,
     payload: Record<string, unknown>,
@@ -385,7 +457,6 @@ export class MeshWorkerPool {
       const timer = setTimeout(() => {
         if (!this.pendingJobs.delete(jobId)) return;
         worker.inFlight = Math.max(0, worker.inFlight - 1);
-        this.penalize(worker, 5);
         reject(new Error("Worker job timed out"));
       }, timeoutMs);
       timer.unref?.();
@@ -430,6 +501,7 @@ export class MeshWorkerPool {
     const threshold = this.validateRequestedDifficulty(params.difficulty);
     const diffHex = threshold.toString(16).padStart(16, "0");
     const tried = new Set<string>();
+    const failed: WorkerSocketRecord[] = [];
     let lastError = "No available PoW workers";
 
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -454,9 +526,11 @@ export class MeshWorkerPool {
           lastError = "Worker returned insufficient PoW difficulty";
           continue;
         }
-        this.reward(worker, latencyMs);
+        this.reward(worker, latencyMs, true);
+        for (const f of failed) this.penalize(f, PENALTY_FAILED);
         return { work, difficulty: check.difficultyHex, workerAddress: worker.payoutAddress };
       } catch (err) {
+        failed.push(worker);
         lastError = err instanceof Error ? err.message : "PoW job failed";
       }
     }
@@ -464,16 +538,16 @@ export class MeshWorkerPool {
   }
 
   /**
-   * Dispatches an allowlisted RPC query. Never credits workers for error responses.
-   * For consensus-critical reads, cross-checks independent workers (distinct payoutAddress
-   * AND distinct IP unless allowSameIpQuorum is enabled for local tests).
+   * Dispatches an allowlisted RPC query. Quorum actions go to several independent workers and
+   * are answered only when enough of them give the same answer, "not found" included.
    */
   public async dispatchRpc(params: {
     body: Record<string, unknown>;
     quorum?: number;
     timeoutMs?: number;
   }): Promise<{ data: Record<string, unknown>; workerAddresses: string[]; quorumVerified: boolean }> {
-    const action = params.body.action;
+    const { body, timeoutMs } = params;
+    const action = body.action;
     if (!isAllowedRpcAction(action)) {
       throw new Error(`RPC action "${String(action)}" is not permitted`);
     }
@@ -481,114 +555,124 @@ export class MeshWorkerPool {
       throw new Error("Use dispatchWork() for work_generate jobs");
     }
 
-    const desiredQuorum = params.quorum ?? 2;
-    const isCritical = QUORUM_RPC_ACTIONS.has(action) && desiredQuorum > 1;
-
-    if (isCritical) {
-      const candidates = this.selectWorkers("rpc", new Set());
-      const distinct: WorkerSocketRecord[] = [];
-      const seenAddrs = new Set<string>();
-      const seenIps = new Set<string>();
-      for (const c of candidates) {
-        if (seenAddrs.has(c.payoutAddress)) continue;
-        if (!this.allowSameIpQuorum && seenIps.has(c.ip)) continue;
-        seenAddrs.add(c.payoutAddress);
-        seenIps.add(c.ip);
-        distinct.push(c);
-        if (distinct.length >= Math.max(desiredQuorum, 3)) break;
-      }
-
-      if (distinct.length >= desiredQuorum) {
-        const settled = await Promise.allSettled(
-          distinct.map(async (w) => {
-            const res = await this.sendJob(w, { kind: "rpc", body: params.body }, params.timeoutMs);
-            const digest = canonicalizeRpcResult(action, res.data);
-            return { worker: w, data: res.data, latencyMs: res.latencyMs, digest };
-          })
-        );
-        const validResponses = settled
-          .filter(
-            (
-              r
-            ): r is PromiseFulfilledResult<{
-              worker: WorkerSocketRecord;
-              data: Record<string, unknown>;
-              latencyMs: number;
-              digest: string;
-            }> => {
-              if (r.status === "fulfilled" && r.value.digest === null) {
-                this.penalize(r.value.worker, 10);
-                return false;
-              }
-              return r.status === "fulfilled" && r.value.digest !== null;
-            }
-          )
-          .map((r) => r.value);
-
-        const groups = new Map<string, typeof validResponses>();
-        for (const item of validResponses) {
-          const arr = groups.get(item.digest) ?? [];
-          arr.push(item);
-          groups.set(item.digest, arr);
-        }
-
-        let winningGroup: typeof validResponses | undefined;
-        for (const g of groups.values()) {
-          if (!winningGroup || g.length > winningGroup.length) winningGroup = g;
-        }
-
-        if (winningGroup && winningGroup.length >= desiredQuorum) {
-          const winnerIds = new Set(winningGroup.map((x) => x.worker.id));
-          for (const item of validResponses) {
-            if (winnerIds.has(item.worker.id)) {
-              this.reward(item.worker, item.latencyMs);
-            } else {
-              this.penalize(item.worker, 25);
-            }
-          }
-          return {
-            data: winningGroup[0].data,
-            workerAddresses: winningGroup.map((x) => x.worker.payoutAddress),
-            quorumVerified: true,
-          };
-        }
-        throw new Error("RPC quorum consensus not reached across independent workers");
-      }
-
+    const quorum = params.quorum ?? 2;
+    if (QUORUM_RPC_ACTIONS.has(action) && quorum > 1) {
+      const picked = this.pickQuorum(quorum);
+      if (picked.length >= quorum) return this.askQuorum(action, body, quorum, picked, timeoutMs);
       if (this.strictQuorum) {
-        throw new Error(`Insufficient distinct RPC workers for quorum (${distinct.length}/${desiredQuorum})`);
+        throw new Error(`Insufficient distinct RPC workers for quorum (${picked.length}/${quorum})`);
       }
     }
 
-    // Single-worker fallback with failover; never reward RPC error responses.
-    const tried = new Set<string>();
+    // One worker, with failover. Its answer is checked for shape and local hashes only.
     let lastError = "No available RPC workers";
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const [worker] = this.selectWorkers("rpc", tried, 1);
-      if (!worker) break;
-      tried.add(worker.id);
+    const failed: WorkerSocketRecord[] = [];
+    for (const worker of this.shuffledRpcWorkers().slice(0, 3)) {
+      let res;
       try {
-        const { data, latencyMs } = await this.sendJob(
-          worker,
-          { kind: "rpc", body: params.body },
-          params.timeoutMs
-        );
-        if (data.error !== undefined && data.error !== null) {
-          lastError = typeof data.error === "string" ? data.error : "Worker returned error";
-          continue;
-        }
-        if (QUORUM_RPC_ACTIONS.has(action) && canonicalizeRpcResult(action, data) === null) {
-          this.penalize(worker, 15);
-          lastError = "Worker returned incomplete RPC payload";
-          continue;
-        }
-        this.reward(worker, latencyMs);
-        return { data, workerAddresses: [worker.payoutAddress], quorumVerified: false };
+        res = await this.sendJob(worker, { kind: "rpc", body }, timeoutMs);
       } catch (err) {
+        failed.push(worker);
         lastError = err instanceof Error ? err.message : "RPC worker failed";
+        continue;
       }
+      const reply = readRpcReply(body, res.data);
+      if (reply.kind !== "answer") {
+        failed.push(worker);
+        lastError = reply.kind === "failed" ? reply.message : "Worker returned an invalid RPC reply";
+        continue;
+      }
+      this.reward(worker, res.latencyMs, false);
+      for (const f of failed) this.penalize(f, PENALTY_FAILED);
+      return { data: reply.data, workerAddresses: [worker.payoutAddress], quorumVerified: false };
     }
     throw new Error(lastError);
+  }
+
+  /**
+   * Answers as soon as enough workers agree, and judges the others once they replied too. The
+   * workers that agreed by then share the pay, so a slow one delays nobody.
+   */
+  private askQuorum(
+    action: string,
+    body: Record<string, unknown>,
+    quorum: number,
+    picked: WorkerSocketRecord[],
+    timeoutMs?: number
+  ): Promise<{ data: Record<string, unknown>; workerAddresses: string[]; quorumVerified: boolean }> {
+    interface Vote {
+      worker: WorkerSocketRecord;
+      latencyMs: number;
+      reply: RpcReply;
+    }
+    const votes: Vote[] = [];
+    // Newcomers cannot outvote the established workers that were asked.
+    const needEstablished = picked.some((w) => this.isEstablished(w));
+    // Every worker broadcasts the same block, so all but the first may hear "Old block".
+    const isOldBlock = (r: RpcReply) => action === "process" && r.kind === "answer" && /^error:old block/.test(r.digest);
+    const findWinners = (isLast: boolean): Vote[] | undefined => {
+      const groups = new Map<string, Vote[]>();
+      const accepted = votes.find((v) => v.reply.kind === "answer" && !v.reply.isError)?.reply;
+      for (const v of votes) {
+        if (v.reply.kind !== "answer") continue;
+        const reply = accepted?.kind === "answer" && isOldBlock(v.reply) ? accepted : v.reply;
+        // Another worker may still get the block accepted.
+        if (action === "process" && reply.isError && !isLast) continue;
+        groups.set(reply.digest, [...(groups.get(reply.digest) ?? []), v]);
+      }
+      return [...groups.values()]
+        .filter((g) => g.length >= quorum && (!needEstablished || g.some((v) => this.isEstablished(v.worker))))
+        .sort((a, b) => b.length - a.length)[0];
+    };
+
+    return new Promise((resolve, reject) => {
+      let winner: RpcReply | undefined;
+      const judge = (): void => {
+        for (const { worker, latencyMs, reply } of votes) {
+          const agrees = reply.kind === "answer" && winner?.kind === "answer" && reply.digest === winner.digest;
+          if (agrees || (isOldBlock(reply) && winner?.kind === "answer" && !winner.isError)) {
+            this.reward(worker, latencyMs, true);
+          } else if (reply.kind === "invalid") this.penalize(worker, PENALTY_FALSE);
+          else if (reply.kind === "failed") this.penalize(worker, PENALTY_FAILED);
+          else if (repliesConflict(reply, winner!)) this.penalize(worker, PENALTY_OUTLIER);
+        }
+      };
+      const onVote = (vote: Vote): void => {
+        votes.push(vote);
+        const isLast = votes.length === picked.length;
+        if (!winner) {
+          const winners = findWinners(isLast);
+          if (winners) {
+            winner = (winners.find((v) => !isOldBlock(v.reply)) ?? winners[0]).reply;
+            resolve({
+              data: (winner as RpcReply & { kind: "answer" }).data,
+              workerAddresses: winners.map((v) => v.worker.payoutAddress),
+              quorumVerified: true,
+            });
+          } else if (isLast) {
+            reject(
+              new Error(
+                action === "process"
+                  ? `Workers did not agree on the result. The block may have been broadcast: look up ${processBlockHash(body)} before creating another one`
+                  : "RPC quorum consensus not reached across independent workers"
+              )
+            );
+          }
+        }
+        if (isLast && winner && !this.closed) judge();
+      };
+      for (const worker of picked) {
+        this.sendJob(worker, { kind: "rpc", body }, timeoutMs).then(
+          (res) => onVote({ worker, latencyMs: res.latencyMs, reply: readRpcReply(body, res.data) }),
+          (err) =>
+            onVote({
+              worker,
+              latencyMs: 0,
+              reply: { kind: "failed", message: err instanceof Error ? err.message : "RPC worker failed" },
+            })
+        );
+      }
+    });
   }
 
   public close(): void {
